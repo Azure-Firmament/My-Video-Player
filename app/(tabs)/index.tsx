@@ -6,7 +6,7 @@ import * as Sharing from "expo-sharing";
 import * as MediaLibrary from "expo-media-library/legacy";
 import { useVideoPlayer, VideoView } from "expo-video";
 import { StatusBar } from "expo-status-bar";
-import { Gesture, GestureDetector } from "react-native-gesture-handler";
+import { Gesture, GestureDetector, GestureHandlerRootView } from "react-native-gesture-handler";
 import * as NavigationBar from "expo-navigation-bar";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -64,6 +64,15 @@ import {
 import { loadCachedLibrary, saveCachedLibrary, type GrantedFolder } from "@/lib/media-cache";
 import { scanAllFilesStorage } from "@/lib/all-files-scan";
 import { getAllFilesStorageRoots, isAllFilesAccessGranted, openAllFilesAccessSettings } from "@/modules/all-files-access";
+
+type PlayerTapDiagnostic = {
+  zone: "left" | "middle" | "right" | "none";
+  gesture: "single" | "double" | "unrecognized";
+  controlsBefore: boolean;
+  controlsAfter: boolean;
+  handlerRan: boolean;
+  handler: string;
+};
 
 function setPlayerTime(player: ReturnType<typeof useVideoPlayer>, value: number) { player.currentTime = value; }
 function setPlayerRate(player: ReturnType<typeof useVideoPlayer>, value: number) { player.playbackRate = value; }
@@ -293,7 +302,7 @@ function PlayerModal({
   onProgress: (item: PlayerVideo, seconds: number, duration: number, force?: boolean) => void;
   resumeAt: number;
   onPlaybackStarted: (video: PlayerVideo) => void;
-  onTapDiagnostic: (value: { zone: "left" | "middle" | "right"; tapCount: 1 | 2; controlsRead: boolean; handler: string }) => void;
+  onTapDiagnostic: (value: PlayerTapDiagnostic) => void;
 }) {
   const sourceUri = video.uri.startsWith("/") ? `file://${video.uri.split("/").map((part) => encodeURIComponent(part)).join("/")}` : video.uri;
   const player = useVideoPlayer({ uri: sourceUri, contentType: "progressive" }, (instance) => {
@@ -333,6 +342,7 @@ function PlayerModal({
   const unlockTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const originalBrightness = useRef(0.5);
   const gestureStart = useRef<{ x: number; y: number; volume: number; brightness: number; seconds: number; mode?: "seek" | "brightness" | "volume" } | null>(null);
+  const tapProbe = useRef<{ x: number; controlsBefore: boolean; handled: boolean } | null>(null);
   const [gestureHint, setGestureHint] = useState("");
   const [playerError, setPlayerError] = useState<string | null>(null);
 
@@ -471,6 +481,7 @@ function PlayerModal({
   const beginGesture = (x: number, y: number) => {
     const current = { x, y, seconds: player.currentTime, brightness: originalBrightness.current, volume: player.volume };
     gestureStart.current = current;
+    tapProbe.current = { x, controlsBefore: controlsRef.current, handled: false };
     void Brightness.getBrightnessAsync().then((brightness) => { if (gestureStart.current === current) current.brightness = brightness; }).catch(() => {});
   };
   const updateGesture = (x: number, y: number) => {
@@ -497,16 +508,28 @@ function PlayerModal({
   const finishGesture = () => {
     const mode = gestureStart.current?.mode;
     gestureStart.current = null;
+    const probe = tapProbe.current;
+    if (!mode && probe) {
+      setTimeout(() => {
+        if (!probe.handled) {
+          const zone = probe.x < viewportWidth / 3 ? "left" : probe.x > viewportWidth * 2 / 3 ? "right" : "middle";
+          onTapDiagnostic({ zone, gesture: "unrecognized", controlsBefore: probe.controlsBefore, controlsAfter: controlsRef.current, handlerRan: false, handler: "touch received; tap gesture not recognized" });
+        }
+        if (tapProbe.current === probe) tapProbe.current = null;
+      }, 0);
+    } else tapProbe.current = null;
     if (mode) setTimeout(() => setGestureHint(""), 750);
   };
   const handleTap = useCallback((x: number, width: number) => {
     const zone: "left" | "middle" | "right" = x < width / 3 ? "left" : x > (width * 2) / 3 ? "right" : "middle";
     const controlsRead = controlsRef.current;
+    const probe = tapProbe.current;
+    if (probe) probe.handled = true;
     if (locked) {
       setUnlockVisible(true);
       if (unlockTimer.current) clearTimeout(unlockTimer.current);
       unlockTimer.current = setTimeout(() => setUnlockVisible(false), 2000);
-      onTapDiagnostic({ zone, tapCount: 1, controlsRead, handler: "locked-tap" });
+      onTapDiagnostic({ zone, gesture: "single", controlsBefore: controlsRead, controlsAfter: controlsRef.current, handlerRan: true, handler: "locked-tap" });
       return;
     }
     if (zone === "middle") {
@@ -514,7 +537,7 @@ function PlayerModal({
       tapTimer.current = null;
       pendingTap.current = null;
       togglePlayback();
-      onTapDiagnostic({ zone, tapCount: 1, controlsRead, handler: "middle-play-pause" });
+      onTapDiagnostic({ zone, gesture: "single", controlsBefore: controlsRead, controlsAfter: controlsRef.current, handlerRan: true, handler: "middle-play-pause" });
       return;
     }
     const pending = pendingTap.current;
@@ -526,7 +549,7 @@ function PlayerModal({
       setHint(zone === "right" ? "+10" : "−10");
       setTimeout(() => setHint(""), 700);
       setControlsVisible(pending.controlsBefore);
-      onTapDiagnostic({ zone, tapCount: 2, controlsRead, handler: "double-tap-seek" });
+      onTapDiagnostic({ zone, gesture: "double", controlsBefore: pending.controlsBefore, controlsAfter: controlsRef.current, handlerRan: true, handler: "double-tap-seek" });
       return;
     }
     if (tapTimer.current) clearTimeout(tapTimer.current);
@@ -537,7 +560,7 @@ function PlayerModal({
       pendingTap.current = null;
       tapTimer.current = null;
     }, 300);
-    onTapDiagnostic({ zone, tapCount: 1, controlsRead, handler: "single-side-toggle" });
+    onTapDiagnostic({ zone, gesture: "single", controlsBefore: controlsRead, controlsAfter: controlsRef.current, handlerRan: true, handler: "single-side-toggle" });
   }, [locked, onTapDiagnostic, player, seconds, seek, setControlsVisible, togglePlayback]);
   const onTapEnd = useCallback((event: { x: number }) => {
     handleTap(event.x, viewportWidth);
@@ -568,6 +591,7 @@ function PlayerModal({
   );
 
   return <Modal visible animationType="fade" onRequestClose={() => { if (speedOpen) setSpeedOpen(false); else if (zoomOpen) setZoomOpen(false); else if (abOpen) setAbOpen(false); else onClose(); }} statusBarTranslucent supportedOrientations={["portrait", "landscape", "portrait-upside-down", "landscape-left", "landscape-right"]}>
+    <GestureHandlerRootView style={{ flex: 1 }}>
     <View style={styles.playerScreen}>
       <StatusBar hidden />
       <View style={styles.videoViewport} onLayout={(event) => { setViewportWidth(event.nativeEvent.layout.width); setViewportHeight(event.nativeEvent.layout.height); }}>
@@ -612,6 +636,7 @@ function PlayerModal({
         {speedOpen ? <View style={styles.speedLayer}><Pressable style={StyleSheet.absoluteFill} onPress={() => setSpeedOpen(false)} /><View style={styles.speedPanel}><Text style={styles.speedTitle}>Playback speed</Text><Text style={styles.speedValue}>{speed.toFixed(2)}×</Text><Slider minimumValue={0.25} maximumValue={4} step={0.05} value={speed} minimumTrackTintColor={C.blue} maximumTrackTintColor="#555" thumbTintColor="#fff" onValueChange={(value) => { setSpeed(value); setPlayerRate(player, value); }} /><View style={styles.speedChips}>{[0.25, 0.5, 1, 1.5, 2, 2.5, 3, 4].map((value) => <Pressable key={value} onPress={() => { setSpeed(value); setPlayerRate(player, value); }} style={[styles.speedChip, speed === value && styles.speedChipOn]}><Text style={styles.speedChipText}>{value}×</Text></Pressable>)}</View><Pressable onPress={() => { setSpeed(1); setPlayerRate(player, 1); }}><Text style={styles.resetSpeed}>Reset</Text></Pressable></View></View> : null}
       </View>
     </View>
+    </GestureHandlerRootView>
   </Modal>;
 }
 export default function HomeScreen() {
@@ -642,7 +667,7 @@ export default function HomeScreen() {
   const [draft, setDraft] = useState<LibrarySettings>(DEFAULT_SETTINGS);
   const [lastFolderScanDebug, setLastFolderScanDebug] = useState<FolderScanDebug[]>([]);
   const [lastFolderTap, setLastFolderTap] = useState<{ key: string; videoCount: number; rowCount: number; rowType: string; emptyReason: string }>({ key: "", videoCount: 0, rowCount: 0, rowType: "none", emptyReason: "No folder has been opened this session." });
-  const [lastPlayerTap, setLastPlayerTap] = useState<{ zone: "left" | "middle" | "right" | "none"; tapCount: 1 | 2; controlsRead: boolean; handler: string }>({ zone: "none", tapCount: 1, controlsRead: true, handler: "No player tap yet" });
+  const [lastPlayerTap, setLastPlayerTap] = useState<PlayerTapDiagnostic>({ zone: "none", gesture: "unrecognized", controlsBefore: true, controlsAfter: true, handlerRan: false, handler: "No player tap yet" });
   const [grantedFolders, setGrantedFolders] = useState<GrantedFolder[]>([]);
   const [fieldsOpen, setFieldsOpen] = useState(true);
   const [advancedOpen, setAdvancedOpen] = useState(true);
@@ -1266,7 +1291,7 @@ export default function HomeScreen() {
         <Pressable style={styles.transferCard} onPress={openExtensionRegistry}><View style={{ flex: 1 }}><Text style={styles.rowTitle}>File extensions</Text><Text style={styles.rowDetail}>Select file extensions for folder scanning.</Text></View><Ionicons name="chevron-forward" size={18} color={C.blue} /></Pressable>
         <View style={styles.settingsSectionHeader}><SectionTitle>Granted folders</SectionTitle><Pressable style={styles.outlineButton} onPress={() => void scanFolder()} disabled={busy}><Text style={styles.outlineText}>Add folder</Text></Pressable></View>
         {grantedFolders.length ? grantedFolders.map((grant) => <View key={grant.uri} style={styles.transferCard}><View style={{ flex: 1 }}><Text style={styles.rowTitle}>{grant.name}</Text><Text style={styles.rowDetail} numberOfLines={2}>{grant.uri}</Text><Text style={styles.rowDetail}>{grant.videos.length} saved video results</Text></View><Pressable accessibilityRole="button" accessibilityLabel={`Remove ${grant.name}`} style={styles.outlineButton} onPress={() => { const remaining = grantedFoldersRef.current.filter((item) => item.uri !== grant.uri); const removed = new Set(grant.videos.map((video) => video.id)); const nextVideos = videosRef.current.filter((video) => !removed.has(video.id)); const nextFolders = foldersRef.current.map((folder) => ({ ...folder, videos: folder.videos.filter((video) => !removed.has(video.id)) })).filter((folder) => folder.videos.length > 0); commitLibrary(nextVideos, nextFolders, remaining); }}><Text style={styles.outlineText}>Remove</Text></Pressable></View>) : <Text style={styles.rowDetail}>No saved folders.</Text>}
-        <SectionTitle>Player tap diagnostics</SectionTitle><Text style={styles.rowDetail}>Zone: {lastPlayerTap.zone} · taps: {lastPlayerTap.tapCount} · controls read: {lastPlayerTap.controlsRead ? "visible" : "hidden"} · handler: {lastPlayerTap.handler}</Text>
+        <SectionTitle>Player tap diagnostics</SectionTitle><Text style={styles.rowDetail}>Zone: {lastPlayerTap.zone} · gesture: {lastPlayerTap.gesture} · controls: {lastPlayerTap.controlsBefore ? "visible" : "hidden"} → {lastPlayerTap.controlsAfter ? "visible" : "hidden"} · handler {lastPlayerTap.handlerRan ? "ran" : "did not run"} ({lastPlayerTap.handler})</Text>
         <SectionTitle>View and sort diagnostics</SectionTitle><Text style={styles.rowDetail}>Mode: {data.settings.mode} · Sort: {data.settings.sort} · Direction: {data.settings.ascending ? "ascending" : "descending"}</Text><Text style={styles.rowDetail}>First sort values: {sortDiagnostics.text}</Text>
         <SectionTitle>Last folder scan diagnostics</SectionTitle>
         <View style={styles.transferCard}><View style={{ flex: 1 }}><Text style={styles.rowTitle}>Last folder tapped</Text><Text style={styles.rowDetail}>Key: {lastFolderTap.key || "(none)"} · videos found: {lastFolderTap.videoCount}</Text><Text style={styles.rowDetail}>Opened-folder rows: {lastFolderTap.rowCount} · type: {lastFolderTap.rowType}</Text>{lastFolderTap.rowCount === 0 ? <Text style={styles.rowDetail}>Empty reason: {lastFolderTap.emptyReason}</Text> : null}</View></View>
