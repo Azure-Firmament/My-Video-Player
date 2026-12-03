@@ -1,0 +1,28 @@
+Rebuild the attached HTML page as a native Android app (Expo / React Native), keeping my existing scanning code and project. The HTML is the final design and behaviour reference: match layout, spacing, colours and every interaction. Replace its sample data and browser-only parts with real device features, as described in the notes at the top of the file.
+
+THEME: true dark (#000 background), accent #4a86e8 (all blue UI, selected states, last-played titles), red badge #f0455a, grey chips #3a3a3c, folder icon #3d4550. No light theme.
+
+DATA: scan all storages (internal, SD card, USB) for video files. Treat these extensions as videos by default: mp4, mkv, avi, mov, wmv, flv, webm, m4v, 3gp, 3g2, mpg, mpeg, ts, m2ts, mts, ogv, vob, divx, f4v, asf, rm, rmvb. Settings lets me add or remove extensions, and import/export settings as a file. Hidden items are those starting with ".". Support the "Show hidden" and "Recognise .nomedia" toggles. Real thumbnails, duration, resolution, frame rate, size and date come from the files. Store played time, resume progress and Mark-as state per video, and keep them across launches.
+
+MAIN SCREEN: title is "Folders" (All folders / Folders modes) or "Videos" (Files mode), white and bold. Top right: view-menu and settings icons. Inside a folder, show a back arrow beside the folder's name and a small blue "Folders" or "Videos" section label above each group. A bottom bar shows the current folder's path with a folder icon when the Path field is on.
+- All folders: every folder that directly contains videos, with no gap under the title.
+- Files: every video in one list or grid.
+- Folders: starts at the storage level (Internal, SD card ID, USB name); with only internal storage, start inside it.
+- Folder row: large grey-blue folder icon with a red badge counting unplayed videos, white name (accent blue if it holds the last played video), "N folders" or "N videos" plus a grey size chip, and the parent path on a third line when the bottom bar isn't showing.
+- Video row: 16:9 thumbnail with the length at bottom right, a progress bar for partly watched videos and a red NEW tag if never played. Title (accent blue if it is the last played in its folder), then plain "Played 17 hours ago", then grey chips for the ticked fields. A three-dot menu offers Rename and Delete.
+- Grid layout shows the same info as tiles.
+
+VIEW MENU (centered dialog): View mode (All folders, Files, Folders), Layout (List, Grid), Sort with 10 options (Title, Date, Played time, Status, Length, Size, Resolution, Path, Frame rate, Type) and an ascending/descending toggle, collapsible Fields (3x3 checkboxes: Thumbnail, Length, File extension, Played time, Resolution, Frame rate, Path, Size, Date), collapsible Advanced (Display length over thumbnail, Show hidden files and folders, Recognise .nomedia), Cancel / Done. Defaults: All folders, List, Title A-Z, with Thumbnail, Length, Played time, Resolution, Path and Size ticked.
+
+SELECTION: long-press a video or folder to start selecting; tapping others adds or removes. Back or tapping empty space clears it, and it ends when nothing is selected. The bottom bar has icons only: Select all, Move, Copy, Mark as (Last played, Finished, New, None), Rename (one item only), Delete (with confirmation). Move and Copy open a full-screen destination picker (storage list with usage bars, folder drill-down, breadcrumb, CREATE folder, MOVE HERE / COPY HERE). Long-press any icon without a label to see a small label.
+
+PLAYER (landscape UI is the reference):
+- Opens in the video's own orientation. Top group (back, title, round action buttons) slides down from the top; bottom group (seek bar with 00:00 times, lock, previous / play-pause / next, zoom, picture-in-picture) slides up from the bottom. Tap the left or right third to show or hide controls (instantly, with animation). Controls stay hidden when a video loops or the next one starts by itself.
+- Round action buttons, icons only (long-press for the name): A-B Repeat, Speed, Screenshot, Screen rotation, Shuffle, Loop.
+- Loop cycles: off (play next video in the folder) -> loop list -> loop one -> off.
+- A-B Repeat: window with blank A and B; tap each to stamp the current time, tap again to clear. Closing the window keeps the repeat. Only A repeats from A at the end; only B repeats from the start.
+- Speed button opens a bottom panel: 0.25x-4.0x slider with two-decimal values, minus/plus, tap the value to type, reset. Tapping outside closes it, and the speed stays.
+- Long-press anywhere: quick speed menu at 2.0x with steps 0.25, 0.5, 1, 1.5, 2, 2.5, 3, 4; drag sideways to change step; after 1.5 s still it collapses to "2.0x Speed Playing"; releasing reverts to the selected speed.
+- Gestures: vertical drag on the left third = brightness, right third = volume (indicators on the opposite side); horizontal drag = seek with a big time and [+00:12] readout; tap the middle third = play/pause; double-tap left/right third = -10/+10 seconds; two-finger pinch = zoom, with a percentage label that disappears. Long-press the zoom button for Fit, Stretch, Crop, 100%, Custom.
+- Lock hides all controls; tap the screen to reveal the unlock icon for 2 seconds, then tap it to unlock.
+- Picture-in-picture: system PiP window with controls: background play top-left, close top-right, expand centre, previous / play-pause / next along the bottom.

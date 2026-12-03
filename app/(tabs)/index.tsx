@@ -1,0 +1,1331 @@
+import { Ionicons, MaterialCommunityIcons as MCI } from "@expo/vector-icons";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import * as DocumentPicker from "expo-document-picker";
+import * as FileSystem from "expo-file-system/legacy";
+import * as Sharing from "expo-sharing";
+import * as MediaLibrary from "expo-media-library/legacy";
+import { useVideoPlayer, VideoView } from "expo-video";
+import { StatusBar } from "expo-status-bar";
+import { Gesture, GestureDetector } from "react-native-gesture-handler";
+import * as NavigationBar from "expo-navigation-bar";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ActivityIndicator,
+  Alert,
+  Animated,
+  AppState,
+  BackHandler,
+  FlatList,
+  Linking,
+  Modal,
+  Platform,
+  Pressable,
+  RefreshControl,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  Image,
+  View,
+} from "react-native";
+import Slider from "@react-native-community/slider";
+import * as Brightness from "expo-brightness";
+import * as ScreenOrientation from "expo-screen-orientation";
+import * as VideoThumbnails from "expo-video-thumbnails";
+import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
+import { getVideoMetadata, type VideoMetadata } from "@/lib/video-metadata-cache";
+import {
+  extensionOf,
+  realVideoPath,
+  safUriToRealPath,
+  formatDuration,
+  chooseAndScanFolder,
+  scanDeviceVideos,
+  sortVideos,
+  type LibraryLayout,
+  type LibraryMode,
+  type MediaField,
+  type PlayerVideo,
+  type SortKey,
+  type VideoFolder,
+  type FolderScanDebug,
+  STANDARD_EXTENSIONS,
+} from "@/lib/media";
+import {
+  DEFAULT_SETTINGS,
+  defaultLocalData,
+  loadLocalData,
+  normalizeSettings,
+  saveLocalData,
+  type LibrarySettings,
+  type LocalLibraryData,
+  type MarkState,
+} from "@/lib/library-settings";
+import { loadCachedLibrary, saveCachedLibrary, type GrantedFolder } from "@/lib/media-cache";
+import { scanAllFilesStorage } from "@/lib/all-files-scan";
+import { getAllFilesStorageRoots, isAllFilesAccessGranted, openAllFilesAccessSettings } from "@/modules/all-files-access";
+
+function setPlayerTime(player: ReturnType<typeof useVideoPlayer>, value: number) { player.currentTime = value; }
+function setPlayerRate(player: ReturnType<typeof useVideoPlayer>, value: number) { player.playbackRate = value; }
+function setPlayerVolume(player: ReturnType<typeof useVideoPlayer>, value: number) { player.volume = value; }
+function formatPlayerTime(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return "00:00";
+  const total = Math.floor(seconds);
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const remainder = total % 60;
+  return hours > 0
+    ? `${hours}:${String(minutes).padStart(2, "0")}:${String(remainder).padStart(2, "0")}`
+    : `${String(minutes).padStart(2, "0")}:${String(remainder).padStart(2, "0")}`;
+}
+
+const C = {
+  background: "#000000", surface: "#121212", raised: "#1F1F22", line: "#2A2A2E",
+  text: "#EEEEEE", secondary: "#8D8D93", tertiary: "#6D6D73", blue: "#4A86E8", blueSoft: "#182B49",
+  red: "#F0455A", chip: "#3A3A3C", folder: "#3D4550",
+};
+const MODE_OPTIONS: { key: LibraryMode; label: string }[] = [
+  { key: "all", label: "All folders" }, { key: "files", label: "Files" }, { key: "folders", label: "Folders" },
+];
+const LAYOUT_OPTIONS: { key: LibraryLayout; label: string }[] = [
+  { key: "list", label: "List" }, { key: "grid", label: "Grid" },
+];
+const SORT_OPTIONS: { key: SortKey; label: string; directions: [string, string] }[] = [
+  { key: "title", label: "Title", directions: ["A–Z", "Z–A"] },
+  { key: "date", label: "Date", directions: ["Oldest", "Newest"] },
+  { key: "played", label: "Played time", directions: ["Oldest", "Newest"] },
+  { key: "status", label: "Status", directions: ["Ascending", "Descending"] },
+  { key: "length", label: "Length", directions: ["Shortest", "Longest"] },
+  { key: "size", label: "Size", directions: ["Smallest", "Largest"] },
+  { key: "resolution", label: "Resolution", directions: ["Lowest", "Highest"] },
+  { key: "path", label: "Path", directions: ["A–Z", "Z–A"] },
+  { key: "frameRate", label: "Frame rate", directions: ["Lowest", "Highest"] },
+  { key: "type", label: "Type", directions: ["A–Z", "Z–A"] },
+];
+const FIELDS: { key: MediaField; label: string }[] = [
+  { key: "thumbnail", label: "Thumbnail" }, { key: "length", label: "Length" },
+  { key: "extension", label: "File extension" }, { key: "playTime", label: "Play time" },
+  { key: "resolution", label: "Resolution" }, { key: "frameRate", label: "Frame rate" },
+  { key: "path", label: "Path" }, { key: "size", label: "Size" }, { key: "date", label: "Date" },
+];
+function SortGlyph({ sort, color }: { sort: SortKey; color: string }) {
+  const iconProps = { size: 21, color };
+  switch (sort) {
+    case "title": return <View style={styles.sortGlyphRow}><Text style={[styles.sortGlyphText, { color }]}>A/Z</Text><Ionicons name="arrow-down" size={15} color={color} /></View>;
+    case "date": return <MCI name="calendar-month-outline" {...iconProps} />;
+    case "played": return <View style={styles.sortGlyphStack}><MCI name="clock-outline" {...iconProps} /><Ionicons name="play" size={9} color={color} style={styles.glyphPlayOverlay} /></View>;
+    case "status": return <View style={styles.sortGlyphStack}><MCI name="dots-circle" {...iconProps} /><Ionicons name="play" size={9} color={color} style={styles.glyphPlayOverlay} /></View>;
+    case "length": return <MCI name="television-play" {...iconProps} />;
+    case "size": return <MCI name="sd" {...iconProps} />;
+    case "resolution": return <View style={[styles.hdGlyph, { borderColor: color }]}><Text style={[styles.hdGlyphText, { color }]}>HD</Text></View>;
+    case "path": return <View style={styles.sortGlyphStack}><MCI name="file-marker-outline" {...iconProps} /><MCI name="map-marker" size={11} color={color} style={styles.glyphPlayOverlay} /></View>;
+    case "frameRate": return <View style={styles.frameRateGlyph}><Text style={[styles.sortGlyphText, { color }]}>60</Text><View style={styles.frameBars}><View style={[styles.frameBar, { height: 5, backgroundColor: color }]} /><View style={[styles.frameBar, { height: 9, backgroundColor: color }]} /><View style={[styles.frameBar, { height: 6, backgroundColor: color }]} /></View></View>;
+    case "type": return <MCI name="file-video-outline" {...iconProps} />;
+  }
+}
+
+function relativePlayed(timestamp: number): string { const days = Math.max(0, Math.floor((Date.now() - timestamp) / 86400000)); return days === 0 ? "today" : days === 1 ? "yesterday" : `${days} days ago`; }
+function formatBytes(bytes: number): string {
+  if (!bytes) return "Size n/a";
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+function folderParentPath(folder: VideoFolder): string {
+  const path = (folder.path ?? folder.videos.find((video) => video.folderPath)?.folderPath ?? "").replace(/\/+$/, "");
+  if (!path) return "Location unavailable";
+  const leaf = path.split("/").pop() ?? "";
+  if (leaf.localeCompare(folder.title, undefined, { sensitivity: "base" }) === 0) {
+    const parent = path.slice(0, path.lastIndexOf("/"));
+    return parent || path;
+  }
+  return path;
+}
+function immediateSubfolderCount(folder: VideoFolder): number {
+  const base = (folder.path ?? "").replace(/\/+$/, "");
+  if (!base) return 0;
+  const prefix = `${base}/`;
+  const children = new Set<string>();
+  for (const video of folder.videos) {
+    const path = (video.folderPath ?? "").replace(/\/+$/, "");
+    if (!path.startsWith(prefix)) continue;
+    const child = path.slice(prefix.length).split("/")[0];
+    if (child) children.add(child);
+  }
+  return children.size;
+}
+function mergeVideos(...groups: PlayerVideo[][]): PlayerVideo[] {
+  return Array.from(new Map(groups.flat().map((video) => {
+    const path = realVideoPath(video)?.replace(/\\/g, "/");
+    return [path ?? video.id, video] as const;
+  })).values());
+}
+function mergeFolders(...groups: VideoFolder[][]): VideoFolder[] {
+  const merged = new Map<string, VideoFolder>();
+  for (const folder of groups.flat()) {
+    const current = merged.get(folder.id);
+    merged.set(folder.id, current ? { ...folder, videos: mergeVideos(current.videos, folder.videos) } : folder);
+  }
+  return Array.from(merged.values());
+}
+function canonicalFolderKey(value?: string | null): string {
+  if (!value?.trim()) return "device";
+  const raw = value.trim();
+  const safPath = safUriToRealPath(raw);
+  if (safPath) return canonicalFolderKey(safPath);
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) return raw;
+  const documentId = raw.match(/^(primary|[A-Za-z0-9._-]+):\/?(.*)$/i);
+  if (documentId) {
+    const root = documentId[1].toLowerCase() === "primary" ? "/storage/emulated/0" : `/storage/${documentId[1]}`;
+    return canonicalFolderKey(documentId[2] ? `${root}/${documentId[2]}` : root);
+  }
+  const normalized = raw.replace(/\\/g, "/").replace(/\/+$/, "");
+  return normalized.startsWith("/")
+    ? normalized.replace(/\/{2,}/g, "/").replace(/^\/storage\/self\/primary(?=\/|$)/i, "/storage/emulated/0")
+    : normalized;
+}
+function videoFolderKey(video: PlayerVideo): string {
+  return canonicalFolderKey(video.folderPath || video.albumId);
+}
+function folderEntryKey(folder: VideoFolder): string {
+  return canonicalFolderKey(folder.path || folder.videos.find((video) => video.folderPath)?.folderPath || folder.id);
+}
+function normalizeFolders(folders: VideoFolder[]): VideoFolder[] {
+  const normalized = new Map<string, VideoFolder>();
+  for (const folder of folders) {
+    const videos = folder.videos.map((video) => ({ ...video, folderPath: video.folderPath ? canonicalFolderKey(video.folderPath) : undefined }));
+    const id = folderEntryKey({ ...folder, videos });
+    const next = { ...folder, id, path: folder.path ? canonicalFolderKey(folder.path) : folder.path, videos };
+    const existing = normalized.get(id);
+    normalized.set(id, existing ? { ...next, videos: mergeVideos(existing.videos, next.videos) } : next);
+  }
+  return Array.from(normalized.values());
+}
+function combinePendingScan(existing: { requestPermission: boolean; message: string } | null, requestPermission: boolean, message: string) {
+  return {
+    requestPermission: requestPermission || (existing?.requestPermission ?? false),
+    message: existing ? `${existing.message} ${message}` : message,
+  };
+}
+
+function IconButton({ name, label, onPress }: { name: React.ComponentProps<typeof Ionicons>["name"]; label: string; onPress: () => void }) {
+  return <Pressable accessibilityRole="button" accessibilityLabel={label} onPress={onPress} delayLongPress={420} onLongPress={() => Alert.alert(label)} style={styles.iconButton}><Ionicons name={name} size={21} color={C.text} /></Pressable>;
+}
+function SectionTitle({ children }: { children: string }) { return <Text style={styles.sectionTitle}>{children}</Text>; }
+function Pill({ label, selected, onPress }: { label: string; selected: boolean; onPress: () => void }) {
+  return <Pressable onPress={onPress} style={[styles.pill, selected && styles.pillSelected]}><Text style={[styles.pillText, selected && styles.pillTextSelected]}>{label}</Text></Pressable>;
+}
+function ToggleRow({ label, detail, value, onPress }: { label: string; detail?: string; value: boolean; onPress: () => void }) {
+  return <Pressable onPress={onPress} style={styles.toggleRow}><View style={{ flex: 1, paddingRight: 12 }}><Text style={[styles.rowTitle, styles.advancedLabel]}>{label}</Text>{detail ? <Text style={styles.rowDetail}>{detail}</Text> : null}</View><View style={[styles.switch, value && styles.switchOn]}><View style={[styles.knob, value && styles.knobOn]} /></View></Pressable>;
+}
+function EmptyResults({ title, detail, action, onAction }: { title: string; detail: string; action?: string; onAction?: () => void }) {
+  return <View style={styles.noResults}><Ionicons name="film-outline" size={29} color={C.tertiary} /><Text style={styles.noResultsTitle}>{title}</Text><Text style={styles.noResultsCopy}>{detail}</Text>{action && onAction ? <Pressable style={styles.refreshButton} onPress={onAction}><Text style={styles.refreshText}>{action}</Text></Pressable> : null}</View>;
+}
+
+function FolderCard({ folder, layout, lastPlayed, unplayed, onPress }: { folder: VideoFolder; layout: LibraryLayout; lastPlayed: boolean; unplayed: number; onPress: () => void }) {
+  const nestedFolders = immediateSubfolderCount(folder);
+  const totalBytes = folder.videos.reduce((total, video) => total + (video.fileSize ?? 0), 0);
+  return <Pressable onPress={onPress} style={[styles.folderCard, layout === "grid" && styles.folderGridCard]}>
+    <View style={styles.folderGlyph}><Ionicons name="folder" size={49} color={C.folder} />{unplayed ? <View style={styles.folderCountBadge}><Text style={styles.folderCountText}>{unplayed}</Text></View> : null}</View>
+    <View style={{ flex: 1, minWidth: 0 }}>
+      <Text numberOfLines={1} style={[styles.folderTitle, lastPlayed && styles.lastPlayed]}>{folder.title}</Text>
+      <View style={styles.folderMetaRow}><Text style={styles.folderCountLabel}>{nestedFolders ? `${nestedFolders} ${nestedFolders === 1 ? "folder" : "folders"}` : `${folder.videos.length} ${folder.videos.length === 1 ? "video" : "videos"}`}</Text><Text style={styles.folderSizeChip}>{formatBytes(totalBytes)}</Text></View>
+      <Text numberOfLines={1} style={styles.folderPath}>{folderParentPath(folder)}</Text>
+    </View>
+    <Ionicons name="chevron-forward" size={18} color={C.tertiary} />
+  </Pressable>;
+}
+
+function VideoCard({ video, layout, settings, lastPlayed, playedAt, progress, mark, selected, onPress, onLongPress, onMetadata }: {
+  video: PlayerVideo; layout: LibraryLayout; settings: LibrarySettings; lastPlayed: boolean; playedAt?: number; progress?: number; mark?: MarkState; selected: boolean; onPress: () => void; onLongPress: () => void; onMetadata: (videoId: string, metadata: VideoMetadata) => void;
+}) {
+  const [thumb, setThumb] = useState<string | null>(video.thumbnailUri ?? null);
+  const directPath = video.id.startsWith("/storage/") ? video.id : null;
+  useEffect(() => {
+    let active = true;
+    if (directPath) {
+      void getVideoMetadata(directPath, video.fileSize ?? 0, video.modificationTime ?? 0).then((metadata) => {
+        if (!active) return;
+        if (metadata.thumbnailUri) setThumb(metadata.thumbnailUri);
+        onMetadata(video.id, metadata);
+      }).catch(() => {});
+    } else {
+      void VideoThumbnails.getThumbnailAsync(video.uri, { time: 700 }).then((result) => { if (active) setThumb(result.uri); }).catch(() => {});
+    }
+    return () => { active = false; };
+  }, [directPath, onMetadata, video.fileSize, video.id, video.modificationTime, video.uri]);
+  const ext = extensionOf(video.filename).toUpperCase() || "VIDEO";
+  const metadata = [
+    settings.fields.length ? formatDuration(video.duration) : null,
+    settings.fields.extension ? ext : null,
+    settings.fields.resolution && video.width && video.height ? `${video.width} × ${video.height}` : null,
+    settings.fields.playTime && playedAt ? `Played ${relativePlayed(playedAt)}` : null,
+    settings.fields.frameRate ? video.frameRate ? `${video.frameRate.toFixed(2)} fps` : "— fps" : null,
+    settings.fields.size ? video.fileSize != null ? `${(video.fileSize / 1048576).toFixed(1)} MB` : "— MB" : null,
+    settings.fields.date ? new Date(video.creationTime).toLocaleDateString() : null,
+    settings.fields.path ? video.folderPath ?? video.uri : null,
+  ].filter(Boolean);
+  return layout === "grid" ? <Pressable onPress={onPress} onLongPress={onLongPress} delayLongPress={380} style={[styles.gridVideo, selected && styles.selectedItem]}>
+    <View style={styles.gridThumb}>{thumb ? <Image source={{ uri: thumb }} style={styles.thumbImage} /> : <Ionicons name="film-outline" size={34} color="#75849A" />}{settings.displayLengthOnThumbnail && settings.fields.length ? <View style={styles.durationBadge}><Text style={styles.durationText}>{formatDuration(video.duration)}</Text></View> : null}{mark === "new" || (!playedAt && mark !== "finished" && mark !== "lastPlayed") ? <View style={styles.newBadge}><Text style={styles.newBadgeText}>NEW</Text></View> : null}{mark === "finished" ? <View style={styles.finishedBadge}><Text style={styles.newBadgeText}>FINISHED</Text></View> : null}{lastPlayed ? <View style={styles.lastDot} /> : null}{progress && video.duration > 0 && progress < video.duration ? <View style={styles.progressTrack}><View style={[styles.progressValue, { width: `${Math.max(0, Math.min(100, progress / video.duration * 100))}%` }]} /></View> : null}</View>
+    <Text numberOfLines={2} style={[styles.gridTitle, lastPlayed && styles.lastPlayed]}>{video.filename}</Text>
+    <Text numberOfLines={1} style={styles.gridMeta}>{metadata.filter((value) => value !== formatDuration(video.duration)).slice(0, 2).join(" · ") || "Local video"}</Text>
+  </Pressable> : <Pressable onPress={onPress} onLongPress={onLongPress} delayLongPress={380} style={[styles.videoRow, selected && styles.selectedItem]}>
+    {settings.fields.thumbnail ? <View style={styles.listThumb}>{thumb ? <Image source={{ uri: thumb }} style={styles.thumbImage} /> : <Ionicons name="play" size={19} color={C.blue} />}{settings.displayLengthOnThumbnail && settings.fields.length ? <View style={styles.durationBadge}><Text style={styles.durationText}>{formatDuration(video.duration)}</Text></View> : null}</View> : null}
+    <View style={{ flex: 1, minWidth: 0 }}><Text numberOfLines={1} style={[styles.rowTitle, lastPlayed && styles.lastPlayed]}>{video.filename}</Text><Text numberOfLines={1} style={styles.rowDetail}>{!playedAt ? "NEW   ·   " : ""}{metadata.join("   ·   ") || "On this device"}</Text></View>
+    <Ionicons name="play-circle-outline" size={25} color={C.secondary} />
+  </Pressable>;
+}
+
+function PlayerModal({
+  video,
+  playlist,
+  onClose,
+  onSelect,
+  onProgress,
+  resumeAt,
+  onPlaybackStarted,
+  onTapDiagnostic,
+}: {
+  video: PlayerVideo;
+  playlist: PlayerVideo[];
+  onClose: () => void;
+  onSelect: (next: PlayerVideo) => void;
+  onProgress: (item: PlayerVideo, seconds: number, duration: number, force?: boolean) => void;
+  resumeAt: number;
+  onPlaybackStarted: (video: PlayerVideo) => void;
+  onTapDiagnostic: (value: { zone: "left" | "middle" | "right"; tapCount: 1 | 2; controlsRead: boolean; handler: string }) => void;
+}) {
+  const sourceUri = video.uri.startsWith("/") ? `file://${video.uri.split("/").map((part) => encodeURIComponent(part)).join("/")}` : video.uri;
+  const player = useVideoPlayer({ uri: sourceUri, contentType: "progressive" }, (instance) => {
+    instance.timeUpdateEventInterval = 1;
+    instance.keepScreenOnWhilePlaying = true;
+    if (resumeAt > 0 && (!video.duration || resumeAt < video.duration - 2)) setPlayerTime(instance, resumeAt);
+    instance.play();
+  });
+  const [seconds, setSeconds] = useState(0);
+  const [duration, setDuration] = useState(video.duration || 0);
+  const [playing, setPlaying] = useState(true);
+  const [controls, setControls] = useState(true);
+  const controlsRef = useRef(true);
+  const [speed, setSpeed] = useState(1);
+  const [speedOpen, setSpeedOpen] = useState(false);
+  const [abOpen, setAbOpen] = useState(false);
+  const [pointA, setPointA] = useState<number | null>(null);
+  const [pointB, setPointB] = useState<number | null>(null);
+  const [loop, setLoop] = useState(0);
+  const [shuffle, setShuffle] = useState(false);
+  const [fit, setFit] = useState<"contain" | "cover" | "fill">("contain");
+  const [zoomOpen, setZoomOpen] = useState(false);
+  const [longPressTip, setLongPressTip] = useState("");
+  const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const tapTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingTap = useRef<{ side: "left" | "right"; controlsBefore: boolean } | null>(null);
+  const [controlsAnim] = useState(() => new Animated.Value(1));
+  const safeInsets = useSafeAreaInsets();
+  const [seeking, setSeeking] = useState(false);
+  const [hint, setHint] = useState("");
+  const videoView = useRef<VideoView>(null);
+  const [viewportWidth, setViewportWidth] = useState(1);
+  const [viewportHeight, setViewportHeight] = useState(1);
+  const [locked, setLocked] = useState(false);
+  const [unlockVisible, setUnlockVisible] = useState(false);
+  const unlockTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const originalBrightness = useRef(0.5);
+  const gestureStart = useRef<{ x: number; y: number; volume: number; brightness: number; seconds: number; mode?: "seek" | "brightness" | "volume" } | null>(null);
+  const [gestureHint, setGestureHint] = useState("");
+  const [playerError, setPlayerError] = useState<string | null>(null);
+
+  const ordered = useMemo(() => playlist.length ? playlist : [video], [playlist, video]);
+  useEffect(() => {
+    const statusSubscription = player.addListener("statusChange", (event) => {
+      if (event.status === "error") setPlayerError(event.error?.message ?? "The player reported an unspecified playback error.");
+      else if (event.status === "readyToPlay") setPlayerError(null);
+    });
+    const playingSubscription = player.addListener("playingChange", (event) => {
+      setPlaying(event.isPlaying);
+      if (event.isPlaying) onPlaybackStarted(video);
+    });
+    return () => { statusSubscription.remove(); playingSubscription.remove(); };
+  }, [onPlaybackStarted, player, video]);
+  useEffect(() => {
+    void Brightness.getBrightnessAsync().then((value) => { originalBrightness.current = value; }).catch(() => {});
+    const lock = video.width && video.height && video.width > video.height
+      ? ScreenOrientation.OrientationLock.LANDSCAPE
+      : ScreenOrientation.OrientationLock.PORTRAIT;
+    void ScreenOrientation.lockAsync(lock).catch(() => {});
+    return () => { void ScreenOrientation.unlockAsync().catch(() => {}); void Brightness.setBrightnessAsync(originalBrightness.current).catch(() => {}); if (unlockTimer.current) clearTimeout(unlockTimer.current); };
+  }, [video.id, video.width, video.height]);
+  useEffect(() => {
+    if (Platform.OS === "android") {
+      void NavigationBar.setVisibilityAsync("hidden").catch(() => {});
+    }
+    const keepImmersive = setInterval(() => {
+      if (Platform.OS === "android") void NavigationBar.setVisibilityAsync("hidden").catch(() => {});
+    }, 1200);
+    return () => {
+      clearInterval(keepImmersive);
+      if (Platform.OS === "android") {
+        void NavigationBar.setVisibilityAsync("visible").catch(() => {});
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    Animated.timing(controlsAnim, { toValue: controls ? 1 : 0, duration: 180, useNativeDriver: true }).start();
+  }, [controls, controlsAnim]);
+
+  useEffect(() => {
+    const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
+      if (speedOpen) { setSpeedOpen(false); return true; }
+      if (zoomOpen) { setZoomOpen(false); return true; }
+      if (abOpen) { setAbOpen(false); return true; }
+      onClose();
+      return true;
+    });
+    return () => subscription.remove();
+  }, [abOpen, onClose, speedOpen, zoomOpen]);
+  const videoIndex = ordered.findIndex((item) => item.id === video.id);
+  const moveTo = (direction: -1 | 1) => {
+    let index = videoIndex + direction;
+    if (shuffle && direction === 1 && ordered.length > 1) {
+      index = Math.floor(Math.random() * ordered.length);
+      if (index === videoIndex) index = (index + 1) % ordered.length;
+    }
+    if (loop === 1) index = (index + ordered.length) % ordered.length;
+    if (index >= 0 && index < ordered.length) onSelect(ordered[index]);
+  };
+
+  const setControlsVisible = useCallback((visible: boolean) => {
+    controlsRef.current = visible;
+    setControls(visible);
+    if (hideTimer.current) clearTimeout(hideTimer.current);
+    hideTimer.current = visible ? setTimeout(() => {
+      controlsRef.current = false;
+      setControls(false);
+      hideTimer.current = null;
+    }, 3500) : null;
+  }, []);
+  useEffect(() => {
+    controlsRef.current = true;
+    hideTimer.current = setTimeout(() => {
+      controlsRef.current = false;
+      setControls(false);
+      hideTimer.current = null;
+    }, 3500);
+    return () => {
+      if (hideTimer.current) clearTimeout(hideTimer.current);
+      if (tapTimer.current) clearTimeout(tapTimer.current);
+      pendingTap.current = null;
+    };
+  }, [setControlsVisible]);
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const t = player.currentTime || 0;
+      const d = player.duration || video.duration || 0;
+      setSeconds(t);
+      setDuration(d);
+      setPlaying(!!player.playing);
+      if (!seeking && Math.floor(t) % 5 === 0) onProgress(video, t, d);
+      if (pointB !== null && t >= pointB) {
+        setPlayerTime(player, pointA ?? 0);
+      }
+      if (pointA !== null && pointB === null && d > 0 && t >= d - 0.35) setPlayerTime(player, pointA);
+      else if (d > 0 && t >= d - 0.35) {
+        if (loop === 2) setPlayerTime(player, 0);
+        else if (shuffle && ordered.length > 1) { let next = Math.floor(Math.random() * ordered.length); if (next === videoIndex) next = (next + 1) % ordered.length; onSelect(ordered[next]); }
+        else if (videoIndex >= 0 && videoIndex < ordered.length - 1) onSelect(ordered[videoIndex + 1]);
+        else if (loop === 1) onSelect(ordered[0]);
+      }
+    }, 1000);
+    return () => {
+      clearInterval(timer);
+      onProgress(video, player.currentTime || 0, player.duration || video.duration || 0, true);
+    };
+  }, [player, video, onProgress, pointA, pointB, loop, shuffle, videoIndex, ordered, onSelect, seeking]);
+
+  const togglePlayback = useCallback(() => {
+    if (player.playing) player.pause(); else player.play();
+    setPlaying(!player.playing);
+  }, [player]);
+  const seek = useCallback((value: number) => {
+    const target = Math.max(0, Math.min(duration || 0, value));
+    setPlayerTime(player, target);
+    setSeconds(target);
+  }, [duration, player]);
+  const cycleLoop = () => setLoop((value) => (value + 1) % 3);
+  const stamp = (which: "A" | "B") => {
+    const setter = which === "A" ? setPointA : setPointB;
+    const point = which === "A" ? pointA : pointB;
+    if (point !== null) setter(null);
+    else if (which === "A") {
+      setPointA(seconds);
+      if (pointB !== null && pointB <= seconds) setPointB(null);
+    } else {
+      setPointB(seconds);
+      if (pointA === null) setPointA(0);
+      if (pointA !== null && pointA >= seconds) setPointA(null);
+    }
+  };
+
+  const beginGesture = (x: number, y: number) => {
+    const current = { x, y, seconds: player.currentTime, brightness: originalBrightness.current, volume: player.volume };
+    gestureStart.current = current;
+    void Brightness.getBrightnessAsync().then((brightness) => { if (gestureStart.current === current) current.brightness = brightness; }).catch(() => {});
+  };
+  const updateGesture = (x: number, y: number) => {
+    const start = gestureStart.current;
+    if (!start || !viewportHeight) return;
+    const dx = x - start.x, dy = y - start.y;
+    if (!start.mode && Math.max(Math.abs(dx), Math.abs(dy)) > 12) {
+      start.mode = Math.abs(dx) > Math.abs(dy) ? "seek" : start.x < viewportWidth / 3 ? "brightness" : start.x > viewportWidth * 2 / 3 ? "volume" : undefined;
+    }
+    if (start.mode === "seek") {
+      const next = Math.max(0, Math.min(duration, start.seconds + dx * Math.max(0.12, duration / Math.max(viewportWidth, 1))));
+      seek(next);
+      setGestureHint(`${formatDuration(next)}  ${dx >= 0 ? "+" : "−"}${formatDuration(Math.abs(dx) * Math.max(0.12, duration / Math.max(viewportWidth, 1)))}`);
+    } else if (start.mode === "brightness") {
+      const value = Math.max(0.05, Math.min(1, start.brightness - dy / viewportHeight));
+      void Brightness.setBrightnessAsync(value).catch(() => {});
+      setGestureHint(`Brightness  ${Math.round(value * 100)}%`);
+    } else if (start.mode === "volume") {
+      const value = Math.max(0, Math.min(1, start.volume - dy / viewportHeight));
+      setPlayerVolume(player, value);
+      setGestureHint(`Volume  ${Math.round(value * 100)}%`);
+    }
+  };
+  const finishGesture = () => {
+    const mode = gestureStart.current?.mode;
+    gestureStart.current = null;
+    if (mode) setTimeout(() => setGestureHint(""), 750);
+  };
+  const handleTap = useCallback((x: number, width: number) => {
+    const zone: "left" | "middle" | "right" = x < width / 3 ? "left" : x > (width * 2) / 3 ? "right" : "middle";
+    const controlsRead = controlsRef.current;
+    if (locked) {
+      setUnlockVisible(true);
+      if (unlockTimer.current) clearTimeout(unlockTimer.current);
+      unlockTimer.current = setTimeout(() => setUnlockVisible(false), 2000);
+      onTapDiagnostic({ zone, tapCount: 1, controlsRead, handler: "locked-tap" });
+      return;
+    }
+    if (zone === "middle") {
+      if (tapTimer.current) clearTimeout(tapTimer.current);
+      tapTimer.current = null;
+      pendingTap.current = null;
+      togglePlayback();
+      onTapDiagnostic({ zone, tapCount: 1, controlsRead, handler: "middle-play-pause" });
+      return;
+    }
+    const pending = pendingTap.current;
+    if (pending?.side === zone && tapTimer.current) {
+      clearTimeout(tapTimer.current);
+      tapTimer.current = null;
+      pendingTap.current = null;
+      seek((player.currentTime || seconds) + (zone === "right" ? 10 : -10));
+      setHint(zone === "right" ? "+10" : "−10");
+      setTimeout(() => setHint(""), 700);
+      setControlsVisible(pending.controlsBefore);
+      onTapDiagnostic({ zone, tapCount: 2, controlsRead, handler: "double-tap-seek" });
+      return;
+    }
+    if (tapTimer.current) clearTimeout(tapTimer.current);
+    const controlsBefore = controlsRef.current;
+    pendingTap.current = { side: zone, controlsBefore };
+    setControlsVisible(!controlsBefore);
+    tapTimer.current = setTimeout(() => {
+      pendingTap.current = null;
+      tapTimer.current = null;
+    }, 300);
+    onTapDiagnostic({ zone, tapCount: 1, controlsRead, handler: "single-side-toggle" });
+  }, [locked, onTapDiagnostic, player, seconds, seek, setControlsVisible, togglePlayback]);
+  const onTapEnd = useCallback((event: { x: number }) => {
+    handleTap(event.x, viewportWidth);
+  }, [handleTap, viewportWidth]);
+  const tapGesture = useMemo(() => Gesture.Tap()
+    .maxDuration(280)
+    .maxDistance(14)
+    .runOnJS(true)
+    // RNGH stores this callback and invokes it after recognition on the JS event thread, not during render.
+    // eslint-disable-next-line react-hooks/refs
+    .onEnd(onTapEnd), [onTapEnd]);
+  const toggleFit = (value: "contain" | "cover" | "fill") => { setFit(value); setZoomOpen(false); };
+  const showActionTip = (label: string) => {
+    if (longPressTimer.current) clearTimeout(longPressTimer.current);
+    setLongPressTip(label);
+    longPressTimer.current = setTimeout(() => { setLongPressTip(""); longPressTimer.current = null; }, 1500);
+  };
+  const clearActionTip = () => {
+    if (longPressTimer.current) clearTimeout(longPressTimer.current);
+    longPressTimer.current = null;
+    setLongPressTip("");
+  };
+  const renderActionButton = (key: string, label: string, content: React.ReactNode, onPress: () => void, inactive = false) => (
+    <Pressable key={key} accessibilityLabel={label} onLongPress={() => showActionTip(label)} onPressOut={clearActionTip} onPress={onPress} delayLongPress={400} style={[styles.playerActionButton, inactive && styles.playerActionInactive]}>
+      <View style={styles.playerActionCircle}>{content}</View>
+      {longPressTip === label ? <View pointerEvents="none" style={styles.longPressTip}><Text style={styles.longPressTipText}>{label}</Text></View> : null}
+    </Pressable>
+  );
+
+  return <Modal visible animationType="fade" onRequestClose={() => { if (speedOpen) setSpeedOpen(false); else if (zoomOpen) setZoomOpen(false); else if (abOpen) setAbOpen(false); else onClose(); }} statusBarTranslucent supportedOrientations={["portrait", "landscape", "portrait-upside-down", "landscape-left", "landscape-right"]}>
+    <View style={styles.playerScreen}>
+      <StatusBar hidden />
+      <View style={styles.videoViewport} onLayout={(event) => { setViewportWidth(event.nativeEvent.layout.width); setViewportHeight(event.nativeEvent.layout.height); }}>
+        <VideoView ref={videoView} player={player} style={styles.videoView} contentFit={fit} nativeControls={false} allowsPictureInPicture />
+        <GestureDetector gesture={tapGesture}><View pointerEvents="box-only" style={StyleSheet.absoluteFill} onTouchStart={(event) => beginGesture(event.nativeEvent.locationX, event.nativeEvent.locationY)} onTouchMove={(event) => updateGesture(event.nativeEvent.locationX, event.nativeEvent.locationY)} onTouchEnd={finishGesture} /></GestureDetector>
+        {playerError ? <View style={styles.playerError}><Text style={styles.playerErrorTitle}>Unable to play this video</Text><Text style={styles.playerErrorCopy}>Source tried: {sourceUri}</Text><Text style={styles.playerErrorCopy}>Player error: {playerError}</Text></View> : null}
+        {(hint || gestureHint) ? <View pointerEvents="none" style={styles.playerHint}><Text style={styles.playerHintText}>{gestureHint || hint}</Text></View> : null}
+        {locked && unlockVisible ? <Pressable onTouchEnd={(event) => event.stopPropagation()} onPress={() => { setLocked(false); setUnlockVisible(false); setControlsVisible(true); }} style={styles.unlockButton}><Text style={styles.unlockText}>Unlock</Text></Pressable> : null}
+        <Animated.View pointerEvents={controls && !locked ? "box-none" : "none"} style={[styles.playerControls, { opacity: controlsAnim }]}>
+          <Animated.View pointerEvents="box-none" style={[styles.playerTop, { paddingTop: Math.max(8, safeInsets.top), paddingLeft: Math.max(8, safeInsets.left + 8), paddingRight: Math.max(8, safeInsets.right + 8), transform: [{ translateY: controlsAnim.interpolate({ inputRange: [0, 1], outputRange: [-260, 0] }) }] }]}>
+            <View pointerEvents="box-none" style={styles.playerTitleRow}>
+              <IconButton name="arrow-back" label="Back" onPress={onClose} />
+              <Text pointerEvents="none" numberOfLines={1} ellipsizeMode="tail" style={styles.playerTitle}>{video.filename}</Text>
+            </View>
+            <View pointerEvents="box-none" style={styles.topActions}>
+              {renderActionButton("ab", "A - B Repeat", <View style={styles.abActionGlyph}><Text style={styles.abActionText}>A→</Text><Text style={styles.abActionText}>←B</Text></View>, () => setAbOpen((value) => !value))}
+              {renderActionButton("speed", "Speed", <Text style={styles.speedActionText}>{Number(speed.toFixed(2))}X</Text>, () => setSpeedOpen(true))}
+              {renderActionButton("screenshot", "Screenshot", <MCI name="scan-helper" size={34} color="#fff" />, () => setHint("Screenshot requires native capture support"))}
+              {renderActionButton("rotation", "Rotation", <MCI name="rotate-3d-variant" size={34} color="#fff" />, () => { const isLandscape = video.width >= video.height; const target = isLandscape ? ScreenOrientation.OrientationLock.PORTRAIT : ScreenOrientation.OrientationLock.LANDSCAPE; void ScreenOrientation.lockAsync(target).catch(() => setHint("Rotation is not supported on this device")); })}
+              {renderActionButton("shuffle", "Shuffle", <Ionicons name="shuffle" size={31} color="#fff" />, () => setShuffle((value) => !value))}
+              {renderActionButton("loop", loop === 0 ? "Loop off" : loop === 1 ? "Loop list" : "Loop one", <View style={styles.loopActionGlyph}><MCI name="repeat" size={30} color="#fff" />{loop === 2 ? <Text style={styles.loopOne}>1</Text> : null}</View>, cycleLoop, loop === 0)}
+            </View>
+          </Animated.View>
+          <Animated.View pointerEvents="box-none" style={[styles.playerBottom, { paddingBottom: Math.max(16, safeInsets.bottom), transform: [{ translateY: controlsAnim.interpolate({ inputRange: [0, 1], outputRange: [180, 0] }) }] }]}>
+            <View pointerEvents="box-none" style={styles.seekRow}><Text pointerEvents="none" style={styles.seekTime}>{formatPlayerTime(seconds)}</Text><Slider value={duration ? seconds / duration : 0} minimumValue={0} maximumValue={1} minimumTrackTintColor={C.blue} maximumTrackTintColor="#66666A" thumbTintColor={C.blue} onSlidingStart={() => setSeeking(true)} onValueChange={(value) => setSeconds(value * duration)} onSlidingComplete={(value) => { seek(value * duration); setSeeking(false); }} style={{ flex: 1 }} /><Text pointerEvents="none" style={styles.seekTime}>{formatPlayerTime(duration)}</Text></View>
+            <View pointerEvents="box-none" style={styles.transportRow}>
+              <Pressable onPress={() => { setLocked(true); setControlsVisible(false); setUnlockVisible(false); }} style={styles.transportButton}><Ionicons name="lock-closed-outline" size={31} color="#fff" /></Pressable>
+              <View pointerEvents="box-none" style={styles.transportCenter}>
+                <Pressable onPress={() => moveTo(-1)} style={styles.transportButton}><Ionicons name="play-skip-back" size={32} color="#fff" /></Pressable>
+                <Pressable onPress={togglePlayback} style={styles.transportButton}><Ionicons name={playing ? "pause" : "play"} size={38} color="#fff" /></Pressable>
+                <Pressable onPress={() => moveTo(1)} style={styles.transportButton}><Ionicons name="play-skip-forward" size={32} color="#fff" /></Pressable>
+              </View>
+              <View pointerEvents="box-none" style={styles.transportRight}>
+                <Pressable onPress={() => setZoomOpen(true)} style={styles.transportButton}><View style={styles.zoomGlyphFrame}><MCI name="arrow-left-right" size={23} color="#fff" /></View></Pressable>
+                <Pressable onPress={() => { void videoView.current?.startPictureInPicture().catch(() => setHint("Picture-in-picture is not available")); }} style={styles.transportButton}><MCI name="picture-in-picture-bottom-right-outline" size={29} color="#fff" /></Pressable>
+              </View>
+            </View>
+          </Animated.View>
+        </Animated.View>
+        {abOpen ? <View style={styles.abPanel}><View style={styles.abHeader}><Text style={styles.abTitle}>A - B Repeat</Text><Pressable accessibilityLabel="Close A-B Repeat" onPress={() => setAbOpen(false)}><Ionicons name="close" size={22} color="#fff" /></Pressable></View><View style={styles.abButtons}><Pressable onPress={() => stamp("A")} style={styles.abButton}><Text style={styles.abText}>{pointA === null ? "A" : `A  ${formatDuration(pointA)}`}</Text></Pressable><Text style={{ color: C.tertiary }}>↔</Text><Pressable onPress={() => stamp("B")} style={styles.abButton}><Text style={styles.abText}>{pointB === null ? "B" : `B  ${formatDuration(pointB)}`}</Text></Pressable></View></View> : null}
+        {zoomOpen ? <View style={styles.zoomPanel}><View style={styles.abHeader}><Text style={styles.abTitle}>Zoom</Text><Pressable accessibilityLabel="Close zoom menu" onPress={() => setZoomOpen(false)}><Ionicons name="close" size={22} color="#fff" /></Pressable></View><View style={styles.zoomChoices}>{(["contain", "cover", "fill"] as const).map((value) => <Pressable key={value} onPress={() => toggleFit(value)} style={[styles.zoomChoice, fit === value && styles.speedChipOn]}><Text style={styles.abText}>{value === "contain" ? "Fit" : value === "cover" ? "Crop" : "Stretch"}</Text></Pressable>)}</View></View> : null}
+        {speedOpen ? <View style={styles.speedLayer}><Pressable style={StyleSheet.absoluteFill} onPress={() => setSpeedOpen(false)} /><View style={styles.speedPanel}><Text style={styles.speedTitle}>Playback speed</Text><Text style={styles.speedValue}>{speed.toFixed(2)}×</Text><Slider minimumValue={0.25} maximumValue={4} step={0.05} value={speed} minimumTrackTintColor={C.blue} maximumTrackTintColor="#555" thumbTintColor="#fff" onValueChange={(value) => { setSpeed(value); setPlayerRate(player, value); }} /><View style={styles.speedChips}>{[0.25, 0.5, 1, 1.5, 2, 2.5, 3, 4].map((value) => <Pressable key={value} onPress={() => { setSpeed(value); setPlayerRate(player, value); }} style={[styles.speedChip, speed === value && styles.speedChipOn]}><Text style={styles.speedChipText}>{value}×</Text></Pressable>)}</View><Pressable onPress={() => { setSpeed(1); setPlayerRate(player, 1); }}><Text style={styles.resetSpeed}>Reset</Text></Pressable></View></View> : null}
+      </View>
+    </View>
+  </Modal>;
+}
+export default function HomeScreen() {
+  const [data, setData] = useState<LocalLibraryData>(defaultLocalData);
+  const [loaded, setLoaded] = useState(false);
+  const [videos, setVideos] = useState<PlayerVideo[]>([]);
+  const [metadataByVideoId, setMetadataByVideoId] = useState<Record<string, VideoMetadata>>({});
+  const [folders, setFolders] = useState<VideoFolder[]>([]);
+  const [scanned, setScanned] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [videoAccess, setVideoAccess] = useState<"all" | "limited" | "none">("none");
+  const [notice, setNotice] = useState("");
+  const [allFilesGranted, setAllFilesGranted] = useState(false);
+  const [scanProgress, setScanProgress] = useState<{ foldersScanned: number; currentPath: string } | null>(null);
+  const [showView, setShowView] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+  const [showExtensionRegistry, setShowExtensionRegistry] = useState(false);
+  const [showAddExtension, setShowAddExtension] = useState(false);
+  const [registryAddText, setRegistryAddText] = useState("");
+  const [registryError, setRegistryError] = useState("");
+  const [selectedExtensions, setSelectedExtensions] = useState<string[]>([]);
+  const extensionBaseRef = useRef<string[]>([]);
+  const [selectedVideo, setSelectedVideo] = useState<PlayerVideo | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [currentFolder, setCurrentFolder] = useState<string | null>(null);
+  const [browsePath, setBrowsePath] = useState<string | null>(null);
+  const [autoEnteredSingleRoot, setAutoEnteredSingleRoot] = useState(false);
+  const [draft, setDraft] = useState<LibrarySettings>(DEFAULT_SETTINGS);
+  const [lastFolderScanDebug, setLastFolderScanDebug] = useState<FolderScanDebug[]>([]);
+  const [lastFolderTap, setLastFolderTap] = useState<{ key: string; videoCount: number; rowCount: number; rowType: string; emptyReason: string }>({ key: "", videoCount: 0, rowCount: 0, rowType: "none", emptyReason: "No folder has been opened this session." });
+  const [lastPlayerTap, setLastPlayerTap] = useState<{ zone: "left" | "middle" | "right" | "none"; tapCount: 1 | 2; controlsRead: boolean; handler: string }>({ zone: "none", tapCount: 1, controlsRead: true, handler: "No player tap yet" });
+  const [grantedFolders, setGrantedFolders] = useState<GrantedFolder[]>([]);
+  const [fieldsOpen, setFieldsOpen] = useState(true);
+  const [advancedOpen, setAdvancedOpen] = useState(true);
+  const videosRef = useRef<PlayerVideo[]>([]);
+  const foldersRef = useRef<VideoFolder[]>([]);
+  const grantedFoldersRef = useRef<GrantedFolder[]>([]);
+  const allFilesDirectoryMtimes = useRef<Record<string, number>>({});
+  const cacheScanProfile = useRef<{ extensions: string[]; hiddenItemsIncluded: boolean }>({ extensions: [], hiddenItemsIncluded: false });
+  const settingsScanSnapshot = useRef<{ extensions: string[]; showHidden: boolean } | null>(null);
+  const allFilesGrantedRef = useRef(false);
+  const allFilesGrantStateReady = useRef(false);
+  const firstGrantScanDone = useRef(false);
+  const initialScanStarted = useRef(false);
+  const scanInProgress = useRef(false);
+  const settingsRescanPending = useRef<{ requestPermission: boolean; message: string } | null>(null);
+
+  const commitLibrary = useCallback((nextVideos: PlayerVideo[], nextFolders: VideoFolder[], nextGrants = grantedFoldersRef.current) => {
+    const canonicalVideos = nextVideos.map((video) => ({ ...video, folderPath: video.folderPath ? canonicalFolderKey(video.folderPath) : undefined }));
+    const canonicalFolders = normalizeFolders(nextFolders.map((folder) => ({ ...folder, videos: folder.videos.map((video) => ({ ...video, folderPath: video.folderPath ? canonicalFolderKey(video.folderPath) : undefined })) })));
+    const canonicalGrants = nextGrants.map((grant) => ({ ...grant, videos: grant.videos.map((video) => ({ ...video, folderPath: video.folderPath ? canonicalFolderKey(video.folderPath) : undefined })), folders: normalizeFolders(grant.folders) }));
+    videosRef.current = canonicalVideos;
+    foldersRef.current = canonicalFolders;
+    grantedFoldersRef.current = canonicalGrants;
+    setVideos(canonicalVideos);
+    setFolders(canonicalFolders);
+    setGrantedFolders(canonicalGrants);
+    void saveCachedLibrary(canonicalVideos, canonicalFolders, canonicalGrants, allFilesDirectoryMtimes.current, cacheScanProfile.current.extensions, cacheScanProfile.current.hiddenItemsIncluded).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void Promise.all([loadLocalData(), loadCachedLibrary()]).then(([value, cached]) => {
+      if (!active) return;
+      setData(value);
+      setDraft(value.settings);
+      settingsScanSnapshot.current = { extensions: value.settings.extensions, showHidden: value.settings.showHidden };
+      if (cached) {
+        allFilesDirectoryMtimes.current = cached.allFilesDirectoryMtimes ?? {};
+        cacheScanProfile.current = { extensions: cached.scannedExtensions ?? [], hiddenItemsIncluded: cached.hiddenItemsIncluded ?? false };
+        const canonicalGrants = (cached.grantedFolders ?? []).map((grant) => ({ ...grant, videos: grant.videos.map((video) => ({ ...video, folderPath: video.folderPath ? canonicalFolderKey(video.folderPath) : undefined })), folders: normalizeFolders(grant.folders) }));
+        grantedFoldersRef.current = canonicalGrants;
+        setGrantedFolders(canonicalGrants);
+        const canonicalVideos = cached.videos.map((video) => ({ ...video, folderPath: video.folderPath ? canonicalFolderKey(video.folderPath) : undefined }));
+        const canonicalFolders = normalizeFolders(cached.folders.map((folder) => ({ ...folder, videos: folder.videos.map((video) => ({ ...video, folderPath: video.folderPath ? canonicalFolderKey(video.folderPath) : undefined })) })));
+        videosRef.current = canonicalVideos;
+        foldersRef.current = canonicalFolders;
+        setVideos(canonicalVideos);
+        setFolders(canonicalFolders);
+        void saveCachedLibrary(canonicalVideos, canonicalFolders, canonicalGrants, allFilesDirectoryMtimes.current, cacheScanProfile.current.extensions, cacheScanProfile.current.hiddenItemsIncluded).catch(() => {});
+        setScanned(true);
+      }
+      setLoaded(true);
+    }).catch(() => { if (active) setLoaded(true); });
+    return () => { active = false; };
+  }, []);
+  const saveSettings = useCallback((settings: LibrarySettings) => {
+    setData((previous) => {
+      const next = { ...previous, settings };
+      void saveLocalData(next);
+      return next;
+    });
+  }, []);
+  const persistProgress = useCallback((item: PlayerVideo, seconds: number, _duration: number, force = false) => {
+    if (!force && Math.floor(seconds) % 5 !== 0) return;
+    setData((previous) => {
+      const next = { ...previous, progress: { ...previous.progress, [item.id]: seconds } };
+      void saveLocalData(next);
+      return next;
+    });
+  }, []);
+  const receiveVideoMetadata = useCallback((videoId: string, metadata: VideoMetadata) => {
+    setMetadataByVideoId((current) => {
+      const old = current[videoId];
+      if (old && old.duration === metadata.duration && old.width === metadata.width && old.height === metadata.height && old.frameRate === metadata.frameRate && old.thumbnailUri === metadata.thumbnailUri) return current;
+      return { ...current, [videoId]: metadata };
+    });
+  }, []);
+
+  const scan = useCallback(async (requestPermission = true, startNotice?: string) => {
+    if (scanInProgress.current) return;
+    scanInProgress.current = true;
+    setBusy(true);
+    setNotice(startNotice ?? "");
+    setScanProgress({ foldersScanned: 0, currentPath: "Preparing storage scan…" });
+    try {
+      const allFiles = await isAllFilesAccessGranted();
+      setAllFilesGranted(allFiles);
+      allFilesGrantedRef.current = allFiles;
+      let baseVideos: PlayerVideo[] = [];
+      let baseFolders: VideoFolder[] = [];
+      let mediaScanError = "";
+      let mediaIndexScanned = false;
+      let permission = await MediaLibrary.getPermissionsAsync(false, ["video"]);
+      setVideoAccess(permission.accessPrivileges ?? (permission.granted ? "all" : "none"));
+      if (allFiles) {
+        const roots = await getAllFilesStorageRoots();
+        const pathScan = await scanAllFilesStorage({
+          roots,
+          extensions: data.settings.extensions,
+          includeHidden: data.settings.showHidden,
+          previousDirectoryMtimes: allFilesDirectoryMtimes.current,
+          onProgress: setScanProgress,
+        });
+        allFilesDirectoryMtimes.current = pathScan.directoryMtimes;
+        baseVideos = pathScan.videos;
+        baseFolders = pathScan.folders;
+        if (permission.granted || permission.accessPrivileges === "limited") {
+          try {
+            const indexed = await scanDeviceVideos({ extensions: data.settings.extensions, includeHidden: data.settings.showHidden, requestPermission: false });
+            baseVideos = mergeVideos(baseVideos, indexed.videos);
+            baseFolders = mergeFolders(baseFolders, indexed.folders);
+          } catch { /* Filesystem access remains the primary source when MediaStore is unavailable. */ }
+        }
+        if (roots.length === 0) setNotice("Android did not expose any shared-storage roots to scan.");
+        else if (pathScan.errors.length) setNotice(`Some storage folders could not be read (${pathScan.errors.length}). First: ${pathScan.errors[0]}`);
+      } else {
+        if (permission.granted || permission.accessPrivileges === "limited" || requestPermission) {
+          try {
+            const indexed = await scanDeviceVideos({ extensions: data.settings.extensions, includeHidden: data.settings.showHidden, requestPermission });
+            baseVideos = indexed.videos;
+            baseFolders = indexed.folders;
+            mediaIndexScanned = true;
+          } catch (error) {
+            mediaScanError = error instanceof Error ? error.message : "Android's media index could not be scanned.";
+          }
+        }
+      }
+      permission = await MediaLibrary.getPermissionsAsync(false, ["video"]);
+      setVideoAccess(permission.accessPrivileges ?? (permission.granted ? "all" : "none"));
+      const refreshedGrants: GrantedFolder[] = [];
+      const grantErrors: string[] = [];
+      for (const grant of grantedFoldersRef.current) {
+        try {
+          const rescan = await chooseAndScanFolder({ directoryUri: grant.uri, extensions: data.settings.extensions, includeHidden: data.settings.showHidden, recognizeNomedia: data.settings.recognizeNomedia });
+          if (rescan.error) { refreshedGrants.push(grant); grantErrors.push(`${grant.name}: ${rescan.error}`); }
+          else refreshedGrants.push({ ...grant, videos: rescan.videos, folders: rescan.folders });
+        } catch (error) {
+          refreshedGrants.push(grant);
+          grantErrors.push(`${grant.name}: ${error instanceof Error ? error.message : "Saved folder access failed."}`);
+        }
+      }
+      const safVideos = refreshedGrants.flatMap((grant) => grant.videos);
+      const safFolders = refreshedGrants.flatMap((grant) => grant.folders);
+      if (!allFiles && !mediaIndexScanned && refreshedGrants.length === 0) {
+        if (mediaScanError) setNotice(`${mediaScanError} Saved library results were kept.`);
+        else setNotice("No video or All files access is available. Saved library results were kept.");
+        return;
+      }
+      if (allFiles || mediaIndexScanned || (refreshedGrants.length > 0 && grantErrors.length === 0)) {
+        cacheScanProfile.current = {
+          extensions: data.settings.extensions.map((item) => item.toLowerCase()),
+          hiddenItemsIncluded: data.settings.showHidden,
+        };
+      }
+      commitLibrary(mergeVideos(baseVideos, safVideos), mergeFolders(baseFolders, safFolders), refreshedGrants);
+      if (grantErrors.length) setNotice(`Saved folder access needs attention: ${grantErrors.join("; ")}`);
+      else if (mediaScanError) setNotice(`${mediaScanError} Saved granted folders were still scanned.`);
+      setScanned(true);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Could not scan this device.";
+      if (requestPermission) Alert.alert("Video library scan", message);
+    } finally {
+      scanInProgress.current = false;
+      setBusy(false);
+      setScanProgress(null);
+    }
+  }, [commitLibrary, data.settings.extensions, data.settings.recognizeNomedia, data.settings.showHidden]);
+
+  const scanFolder = useCallback(async () => {
+    setBusy(true);
+    setNotice("");
+    try {
+      const result = await chooseAndScanFolder({
+        extensions: data.settings.extensions,
+        includeHidden: data.settings.showHidden,
+        recognizeNomedia: data.settings.recognizeNomedia,
+        onDiagnostics: setLastFolderScanDebug,
+      });
+      setLastFolderScanDebug(result.debug);
+      if (result.debug[0]?.pickerResult === "granted" && result.debug[0]?.rootUri) {
+        const uri = result.debug[0].rootUri;
+        let fallbackName = uri.split("/").pop() ?? "Selected folder";
+        try { fallbackName = decodeURIComponent(fallbackName); } catch { /* Use the provider's encoded label. */ }
+        const name = result.folders[0]?.title ?? fallbackName;
+        const nextGrants = [...grantedFoldersRef.current.filter((grant) => grant.uri !== uri), { uri, name, videos: result.videos, folders: result.folders }];
+        const allGrantVideos = nextGrants.flatMap((grant) => grant.videos);
+        const allGrantFolders = nextGrants.flatMap((grant) => grant.folders);
+        commitLibrary(mergeVideos(videosRef.current.filter((video) => video.id !== video.uri || allGrantVideos.some((saved) => saved.id === video.id)), result.videos), mergeFolders(foldersRef.current, allGrantFolders), nextGrants);
+      }
+      setScanned(true);
+      setCurrentFolder(null);
+      setBrowsePath(null);
+      if (result.error) setNotice(`Folder scan failed at ${result.debug[0]?.stage ?? "unknown stage"}: ${result.error}`);
+      else if (!result.videos.length) setNotice("Folder scan completed, but no supported video files were found.");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Could not scan the selected folder.";
+      setLastFolderScanDebug([{ pickerResult: "failed", stage: "scan setup", firstError: message, folder: "(scan attempt)", entriesSeen: 0, foldersEntered: 0, filesMatched: 0, dropped: { [message]: 1 } }]);
+      setNotice(`Folder scan failed: ${message}`);
+    }
+    finally { setBusy(false); }
+  }, [commitLibrary, data.settings.extensions, data.settings.recognizeNomedia, data.settings.showHidden]);
+
+  useEffect(() => {
+    if (!loaded || initialScanStarted.current || Platform.OS === "web") return;
+    initialScanStarted.current = true;
+    void Promise.all([
+      MediaLibrary.getPermissionsAsync(false, ["video"]),
+      isAllFilesAccessGranted(),
+      loadCachedLibrary(),
+      AsyncStorage.getItem("all-files-access-prompted.v1"),
+      AsyncStorage.getItem("all-files-access-known.v1"),
+      AsyncStorage.getItem("all-files-access-first-scan.v1"),
+    ]).then(([permission, broad, cached, prompted, known, firstScan]) => {
+      setVideoAccess(permission.accessPrivileges ?? (permission.granted ? "all" : "none"));
+      setAllFilesGranted(broad);
+      allFilesGrantedRef.current = broad;
+      firstGrantScanDone.current = firstScan === "1";
+      allFilesGrantStateReady.current = true;
+      void AsyncStorage.setItem("all-files-access-known.v1", String(broad));
+      const newlyGrantedAllFiles = broad && known === "false" && !firstGrantScanDone.current;
+      if (newlyGrantedAllFiles) {
+        firstGrantScanDone.current = true;
+        void AsyncStorage.setItem("all-files-access-first-scan.v1", "1");
+      }
+      if ((!cached && (broad || permission.granted || permission.accessPrivileges === "limited")) || newlyGrantedAllFiles) {
+        if (!cached && broad) firstGrantScanDone.current = true;
+        if (!cached && broad) void AsyncStorage.setItem("all-files-access-first-scan.v1", "1");
+        void scan(false, newlyGrantedAllFiles ? "All files access was just granted. Scanning storage once…" : undefined);
+      }
+      if (!broad && !cached && !prompted && Platform.OS === "android" && Number(Platform.Version) >= 30) {
+        void AsyncStorage.setItem("all-files-access-prompted.v1", "1");
+        Alert.alert("Find videos across your storage", "Allow All files access to scan internal, SD-card and USB storage by path, including custom video extensions. You can also continue with standard Android video access.", [
+          { text: "Not now", style: "cancel" },
+          { text: "Open Settings", onPress: () => { void openAllFilesAccessSettings(); } },
+        ]);
+      }
+    }).catch(() => {});
+  }, [loaded, scan]);
+
+  useEffect(() => {
+    if (!loaded || Platform.OS === "web") return;
+    const subscription = AppState.addEventListener("change", (state) => {
+      if (state === "active") {
+        void isAllFilesAccessGranted().then((granted) => {
+          if (!allFilesGrantStateReady.current) return;
+          const wasGranted = allFilesGrantedRef.current;
+          allFilesGrantedRef.current = granted;
+          setAllFilesGranted(granted);
+          void AsyncStorage.setItem("all-files-access-known.v1", String(granted));
+          if (granted && !wasGranted && !firstGrantScanDone.current) {
+            firstGrantScanDone.current = true;
+            void AsyncStorage.setItem("all-files-access-first-scan.v1", "1");
+            const message = "All files access was just granted. Scanning storage once…";
+            if (scanInProgress.current) settingsRescanPending.current = combinePendingScan(settingsRescanPending.current, false, message);
+            else void scan(false, message);
+          }
+        });
+      }
+    });
+    return () => subscription.remove();
+  }, [loaded, scan]);
+
+  useEffect(() => {
+    if (!loaded) return;
+    const previous = settingsScanSnapshot.current;
+    if (!previous) {
+      settingsScanSnapshot.current = { extensions: data.settings.extensions, showHidden: data.settings.showHidden };
+      return;
+    }
+    const currentExtensions = data.settings.extensions.map((item) => item.toLowerCase());
+    const previousExtensions = new Set(previous.extensions.map((item) => item.toLowerCase()));
+    const addedExtensions = currentExtensions.filter((item) => !previousExtensions.has(item));
+    const uncoveredExtensions = addedExtensions.filter((item) => !cacheScanProfile.current.extensions.includes(item));
+    const showHiddenWasEnabled = !previous.showHidden && data.settings.showHidden;
+    const hiddenScanNeeded = showHiddenWasEnabled && scanned && !cacheScanProfile.current.hiddenItemsIncluded;
+    settingsScanSnapshot.current = { extensions: data.settings.extensions, showHidden: data.settings.showHidden };
+
+    if (uncoveredExtensions.length || hiddenScanNeeded) {
+      const requestPermission = uncoveredExtensions.length > 0;
+      const message = uncoveredExtensions.length
+        ? `Rescanning because the saved library has no coverage for: ${uncoveredExtensions.map((item) => `.${item}`).join(", ")}.`
+        : "Show hidden was enabled, so scanning once because the saved library skipped hidden items.";
+      if (scanInProgress.current) settingsRescanPending.current = combinePendingScan(settingsRescanPending.current, requestPermission, message);
+      else void scan(requestPermission, message);
+    }
+  }, [data.settings.extensions, data.settings.showHidden, loaded, scan, scanned]);
+
+  useEffect(() => {
+    if (busy || !settingsRescanPending.current) return;
+    const pending = settingsRescanPending.current;
+    settingsRescanPending.current = null;
+    void scan(pending.requestPermission, pending.message);
+  }, [busy, scan]);
+
+  const sortedVideos = useMemo(() => {
+    const enrichedVideos = videos.map((video) => {
+      const metadata = metadataByVideoId[video.id];
+      return metadata ? { ...video, ...metadata } : video;
+    });
+    const accepted = new Set(data.settings.extensions.map((item) => item.toLowerCase()));
+    const matching = enrichedVideos.filter((video) => {
+      if (!accepted.has(extensionOf(video.filename).toLowerCase())) return false;
+      if (data.settings.showHidden) return true;
+      const pathParts = `${video.filename}/${video.folderPath ?? ""}`.replace(/\\/g, "/").split("/");
+      return !pathParts.some((part) => part.startsWith(".") && part !== "." && part !== "..");
+    });
+    const sorted = sortVideos(matching, data.settings.sort, data.settings.ascending, data.playedAt);
+    return data.settings.sort === "status" ? sorted.sort((a, b) => {
+      const rank = (id: string) => data.marks[id] === "new" ? 0 : data.marks[id] === "finished" ? 2 : data.playedAt[id] ? 1 : 0;
+      const delta = rank(a.id) - rank(b.id);
+      return data.settings.ascending ? delta : -delta;
+    }) : sorted;
+  }, [data.marks, data.playedAt, data.settings.ascending, data.settings.extensions, data.settings.showHidden, data.settings.sort, metadataByVideoId, videos]);
+  const current = currentFolder === null ? undefined : folders.find((folder) => folderEntryKey(folder) === currentFolder);
+  const visibleVideoIds = useMemo(() => new Set(sortedVideos.map((video) => video.id)), [sortedVideos]);
+  const sortFolderRows = useCallback((rows: VideoFolder[]) => rows.slice().sort((a, b) => {
+    const values = (folder: VideoFolder) => {
+      const timestamps = folder.videos.map((v) => data.playedAt[v.id] ?? 0);
+      switch (data.settings.sort) {
+        case "title": return folder.title;
+        case "date": return Math.max(0, ...folder.videos.map((v) => v.creationTime));
+        case "played": return Math.max(0, ...timestamps);
+        case "status": return Math.max(0, ...folder.videos.map((v) => data.lastPlayedByFolder[v.albumId ?? "device"] === v.id ? 3 : !data.playedAt[v.id] && data.marks[v.id] !== "finished" ? 2 : data.marks[v.id] === "finished" ? 1 : 0));
+        case "size": return folder.videos.reduce((sum, v) => sum + (v.fileSize ?? 0), 0);
+        case "length": return Math.max(0, ...folder.videos.map((v) => v.duration));
+        case "resolution": return Math.max(0, ...folder.videos.map((v) => v.width * v.height));
+        case "frameRate": return Math.max(0, ...folder.videos.map((v) => v.frameRate ?? 0));
+        case "path": return folder.path ?? folder.id;
+        case "type": return extensionOf(folder.videos[0]?.filename ?? folder.title);
+      }
+    };
+    const av = values(a), bv = values(b);
+    const cmp = typeof av === "string" && typeof bv === "string" ? av.localeCompare(bv, undefined, { sensitivity: "base" }) : Number(av) - Number(bv);
+    return data.settings.ascending ? cmp : -cmp;
+  }), [data.lastPlayedByFolder, data.marks, data.playedAt, data.settings.ascending, data.settings.sort]);
+  const visibleFolders = useMemo(() => sortFolderRows(folders
+    .map((folder) => ({ ...folder, id: folderEntryKey(folder), videos: folder.videos.filter((video) => visibleVideoIds.has(video.id)) }))
+    .filter((folder) => folder.videos.length > 0 && (data.settings.showHidden || !folder.title.startsWith(".")))), [data.settings.showHidden, folders, sortFolderRows, visibleVideoIds]);
+  const folderVideos = useMemo(() => currentFolder === null ? sortedVideos : sortedVideos.filter((video) => videoFolderKey(video) === currentFolder), [currentFolder, sortedVideos]);
+  const openedChildFolders = useMemo(() => {
+    if (currentFolder === null) return [];
+    const prefix = `${currentFolder.replace(/\/$/, "")}/`;
+    return visibleFolders.filter((folder) => {
+      const path = folderEntryKey(folder);
+      return path.startsWith(prefix) && !path.slice(prefix.length).includes("/");
+    });
+  }, [currentFolder, visibleFolders]);
+  const rawFolderVideoCount = currentFolder === null ? 0 : videos.filter((video) => videoFolderKey(video) === currentFolder).length;
+  const folderEmptyReason = rawFolderVideoCount === 0
+    ? "No cached video has this canonical folder key."
+    : "Videos with this key are in the cache but excluded by the current extension or hidden-item filters.";
+  const openFolder = (folder: VideoFolder) => {
+    const key = folderEntryKey(folder);
+    const rawCount = videos.filter((video) => videoFolderKey(video) === key).length;
+    const visibleCount = sortedVideos.filter((video) => videoFolderKey(video) === key).length;
+    const prefix = `${key.replace(/\/$/, "")}/`;
+    const childCount = visibleFolders.filter((candidate) => {
+      const path = folderEntryKey(candidate);
+      return path.startsWith(prefix) && !path.slice(prefix.length).includes("/");
+    }).length;
+    const rowCount = visibleCount + childCount;
+    setLastFolderTap({ key, videoCount: visibleCount, rowCount, rowType: visibleCount && childCount ? "videos and child folders" : childCount ? "folders" : "videos", emptyReason: rowCount ? "none" : rawCount ? "Cached videos are excluded by current filters." : "No cached videos or immediate child folders have this canonical folder key." });
+    setCurrentFolder(key);
+  };
+  const storageRoots = useMemo(() => {
+    const roots = new Map<string, { label: string; videos: PlayerVideo[] }>();
+    for (const video of sortedVideos) {
+      const path = video.folderPath;
+      if (!path) continue;
+      const normalized = path.replace(/\\/g, "/");
+      let rootPath = "", label = "";
+      if (/^\/storage\/emulated\/0(?:\/|$)/.test(normalized)) { rootPath = "/storage/emulated/0"; label = "Internal storage"; }
+      else {
+        const match = normalized.match(/^\/storage\/([^/]+)(?:\/|$)/);
+        if (!match || match[1] === "self") continue;
+        rootPath = `/storage/${match[1]}`;
+        label = match[1];
+      }
+      const entry = roots.get(rootPath) ?? { label, videos: [] };
+      entry.videos.push(video); roots.set(rootPath, entry);
+    }
+    return Array.from(roots.entries()).map(([path, root]) => ({ id: `storage:${path}`, title: root.label, path, storageLabel: root.label, videos: root.videos }));
+  }, [sortedVideos]);
+  const browseChildren = useMemo(() => {
+    if (!browsePath) return [];
+    const prefix = `${browsePath.replace(/\/$/, "")}/`;
+    const children = new Map<string, PlayerVideo[]>();
+    for (const video of sortedVideos) {
+      const path = video.folderPath;
+      if (!path || !path.startsWith(prefix)) continue;
+      const rest = path.slice(prefix.length);
+      const segment = rest.split("/")[0];
+      if (!segment || (!data.settings.showHidden && segment.startsWith("."))) continue;
+      const childPath = `${prefix}${segment}`;
+      const group = children.get(childPath) ?? [];
+      group.push(video); children.set(childPath, group);
+    }
+    return Array.from(children.entries()).map(([path, items]) => ({ id: `dir:${path}`, title: path.split("/").pop() ?? path, path, videos: items }));
+  }, [browsePath, data.settings.showHidden, sortedVideos]);
+  const directBrowseVideos = useMemo(() => browsePath ? sortedVideos.filter((video) => video.folderPath === browsePath) : [], [browsePath, sortedVideos]);
+  const folderMode = data.settings.mode === "folders";
+  const folderView = currentFolder === null && (data.settings.mode === "all" || folderMode && !browsePath);
+  useEffect(() => { if (!folderMode || browsePath || autoEnteredSingleRoot || storageRoots.length !== 1) return; const timer = setTimeout(() => { setBrowsePath(storageRoots[0].path ?? null); setAutoEnteredSingleRoot(true); }, 0); return () => clearTimeout(timer); }, [autoEnteredSingleRoot, browsePath, folderMode, storageRoots]);
+  const screenTitle = folderMode ? (browsePath ? storageRoots.find((root) => root.path === browsePath)?.title ?? browsePath.split("/").pop() : "Folders") : current ? current.title : currentFolder !== null ? "Folder" : data.settings.mode === "files" ? "Videos" : "Folders";
+  const goBackFolders = useCallback(() => {
+    if (!folderMode || !browsePath) return false;
+    const rootMatch = browsePath.match(/^\/storage\/emulated\/0|^\/storage\/[^/]+/);
+    const rootPath = rootMatch?.[0] ?? browsePath;
+    if (browsePath === rootPath) {
+      setBrowsePath(null);
+      setAutoEnteredSingleRoot(true);
+    } else {
+      setBrowsePath(browsePath.slice(0, browsePath.lastIndexOf("/")));
+    }
+    return true;
+  }, [browsePath, folderMode]);
+  useEffect(() => {
+    const subscription = BackHandler.addEventListener("hardwareBackPress", () => goBackFolders());
+    return () => subscription.remove();
+  }, [goBackFolders]);
+
+  const sortDiagnostics = useMemo(() => {
+    const items: { label: string; value: string }[] = folderMode
+      ? (browsePath ? sortFolderRows(browseChildren) : sortFolderRows(storageRoots)).map((f) => ({ label: f.title, value: `${f.title} · ${f.videos.length} videos · ${f.videos.reduce((n, v) => n + (v.fileSize ?? 0), 0)} bytes` }))
+      : (currentFolder !== null ? folderVideos : folderView ? visibleFolders : sortedVideos).slice(0, 3).map((v) => { const video = v as PlayerVideo; return { label: video.filename ?? (v as VideoFolder).title, value: String(video[data.settings.sort as keyof PlayerVideo] ?? video.filename ?? (v as VideoFolder).title) }; });
+    return { items: items.slice(0, 3), text: items.slice(0, 3).map((x) => `${x.label}: ${x.value}`).join(" | ") || "(no items)" };
+  }, [browseChildren, browsePath, currentFolder, data.settings.sort, folderMode, folderVideos, folderView, sortFolderRows, sortedVideos, storageRoots, visibleFolders]);
+  const markPlayed = useCallback((video: PlayerVideo) => {
+    setData((previous) => {
+      const folderId = video.albumId ?? "device";
+      const next = { ...previous, playedAt: { ...previous.playedAt, [video.id]: Date.now() }, lastPlayedByFolder: { ...previous.lastPlayedByFolder, [folderId]: video.id } };
+      void saveLocalData(next);
+      return next;
+    });
+  }, []);
+  const selectPlayerVideo = useCallback((next: PlayerVideo) => { setSelectedVideo(next); }, []);
+  const toggleSelection = (video: PlayerVideo) => setSelectedIds((current) => current.includes(video.id) ? current.filter((id) => id !== video.id) : [...current, video.id]);
+  const markSelected = (mark: MarkState | null) => {
+    setData((previous) => {
+      const marks = { ...previous.marks };
+      const playedAt = { ...previous.playedAt };
+      const lastPlayedByFolder = { ...previous.lastPlayedByFolder };
+      const now = Date.now();
+      for (const id of selectedIds) {
+        if (mark) marks[id] = mark; else delete marks[id];
+        if (mark === "lastPlayed") {
+          const item = folderVideos.find((video) => video.id === id);
+          if (item) { playedAt[id] = now; lastPlayedByFolder[item.albumId ?? "device"] = item.id; }
+        }
+      }
+      const next = { ...previous, marks, playedAt, lastPlayedByFolder };
+      void saveLocalData(next);
+      return next;
+    });
+    setSelectedIds([]);
+  };
+  const selectedVideos = () => videos.filter((video) => selectedIds.includes(video.id));
+  const refreshAfterOperation = (removedIds: Set<string>) => {
+    const nextVideos = videosRef.current.filter((video) => !removedIds.has(video.id));
+    const nextFolders = foldersRef.current
+      .map((folder) => ({ ...folder, videos: folder.videos.filter((item) => !removedIds.has(item.id)) }))
+      .filter((folder) => folder.videos.length);
+    commitLibrary(nextVideos, nextFolders);
+    setSelectedIds([]);
+  };
+  const transferSelected = async (operation: "move" | "copy") => {
+    const selected = selectedVideos();
+    if (!selected.length || Platform.OS !== "android") return;
+    if (selected.some((video) => video.id !== video.uri)) {
+      Alert.alert(`${operation === "move" ? "Move" : "Copy"} unavailable`, "This selection includes Android-indexed videos. To use SAF file operations, scan the source folder with Choose a storage folder first.");
+      return;
+    }
+    try {
+      const access = FileSystem.StorageAccessFramework;
+      const destination = await access.requestDirectoryPermissionsAsync();
+      if (!destination.granted) return;
+      const before = await access.readDirectoryAsync(destination.directoryUri);
+      for (const video of selected) {
+        if (operation === "copy") await access.copyAsync({ from: video.uri, to: destination.directoryUri });
+        else await access.moveAsync({ from: video.uri, to: destination.directoryUri });
+      }
+      const after = await access.readDirectoryAsync(destination.directoryUri);
+      const nameOf = (uri: string) => { const tail = uri.split("/").pop() ?? ""; let decoded = tail; try { decoded = decodeURIComponent(tail); } catch {} return decoded.split(/[/:]/).pop()?.toLowerCase() ?? ""; };
+      const addedNames = new Set(after.filter((uri) => !before.includes(uri)).map(nameOf));
+      const missing = selected.filter((video) => !addedNames.has(video.filename.toLowerCase()));
+      if (missing.length) throw new Error(`The storage provider did not confirm ${missing.length} destination file${missing.length === 1 ? "" : "s"}. Check the target folder before retrying.`);
+      if (operation === "move") refreshAfterOperation(new Set(selected.map((item) => item.id)));
+      else setSelectedIds([]);
+      setNotice(`${operation === "move" ? "Moved" : "Copied"} ${selected.length} video${selected.length === 1 ? "" : "s"}.`);
+    } catch (error) { Alert.alert(`${operation === "move" ? "Move" : "Copy"} failed`, error instanceof Error ? error.message : "The selected storage provider did not allow this operation."); }
+  };
+  const deleteSelected = () => {
+    const selected = selectedVideos();
+    if (!selected.length) return;
+    Alert.alert("Delete videos?", `Permanently delete ${selected.length} selected video${selected.length === 1 ? "" : "s"}? Android may ask you to confirm access.`, [
+      { text: "Cancel", style: "cancel" }, { text: "Delete", style: "destructive", onPress: () => { void (async () => {
+        const saf = selected.filter((video) => video.id === video.uri);
+        const media = selected.filter((video) => video.id !== video.uri);
+        try {
+          for (const item of saf) await FileSystem.StorageAccessFramework.deleteAsync(item.uri);
+          if (media.length) await MediaLibrary.deleteAssetsAsync(media.map((item) => item.id));
+          refreshAfterOperation(new Set(selected.map((item) => item.id)));
+          setNotice(`Deleted ${selected.length} video${selected.length === 1 ? "" : "s"}`);
+        } catch (error) { Alert.alert("Delete failed", error instanceof Error ? error.message : "Android or the storage provider did not allow deletion."); }
+      })(); } },
+    ]);
+  };
+  const renameNotice = () => Alert.alert("Rename", "Android’s indexed-media API does not grant general rename access. For videos added through a SAF provider, rename them in the Files app, then rescan.");
+  const openView = () => { setDraft(data.settings); setShowView(true); };
+  const closeView = () => { setDraft(data.settings); setShowView(false); };
+  const saveView = () => { if (draft.mode === "folders" && data.settings.mode !== "folders") { setBrowsePath(null); setAutoEnteredSingleRoot(false); setCurrentFolder(null); } saveSettings(normalizeSettings(draft)); setShowView(false); setNotice("Saved successfully"); setTimeout(() => setNotice(""), 1800); };
+  const updateExtensionsImmediately = (extensions: string[]) => {
+    const normalized = Array.from(new Set(extensions.map((value) => value.trim().replace(/^\./, "").toLowerCase()).filter((value) => /^[a-z0-9]{1,12}$/.test(value))));
+    settingsScanSnapshot.current = { extensions: normalized, showHidden: data.settings.showHidden };
+    const next = { ...data.settings, extensions: normalized };
+    saveSettings(next);
+    setDraft((previous) => ({ ...previous, extensions: normalized }));
+  };
+  const openExtensionRegistry = () => { extensionBaseRef.current = [...data.settings.extensions]; setSelectedExtensions([]); setShowExtensionRegistry(true); };
+  const closeExtensionRegistry = () => {
+    setShowExtensionRegistry(false);
+    const changed = [...extensionBaseRef.current].sort().join("|") !== [...data.settings.extensions].sort().join("|");
+    extensionBaseRef.current = [...data.settings.extensions];
+    if (changed) setTimeout(() => void scan(false, "Rescanning after extension list changes."), 0);
+  };
+  const addRegistryExtension = () => {
+    const ext = registryAddText.trim().replace(/^\./, "").toLowerCase();
+    if (!/^[a-z0-9]{1,12}$/.test(ext)) { setRegistryError("Enter 1–12 letters or digits."); return; }
+    if (data.settings.extensions.includes(ext)) { setRegistryError("That extension is already in the list."); return; }
+    updateExtensionsImmediately([...data.settings.extensions, ext]); setRegistryAddText(""); setRegistryError(""); setShowAddExtension(false);
+  };
+  const removeRegistryExtensions = () => {
+    updateExtensionsImmediately(data.settings.extensions.filter((ext) => !selectedExtensions.includes(ext)));
+    setSelectedExtensions([]);
+  };
+  const restoreDefaultExtensions = () => Alert.alert("Restore default extensions?", "Your custom extension list will be replaced with the default video extensions.", [{ text: "Cancel", style: "cancel" }, { text: "Restore", onPress: () => { updateExtensionsImmediately([...STANDARD_EXTENSIONS]); setSelectedExtensions([]); } }]);
+
+  const exportSettings = async () => {
+    try {
+      const directory = FileSystem.cacheDirectory;
+      if (!directory) throw new Error("Local cache is not available.");
+      const uri = `${directory}my-video-player-settings.json`;
+      await FileSystem.writeAsStringAsync(uri, JSON.stringify(draft, null, 2), { encoding: FileSystem.EncodingType.UTF8 });
+      if (await Sharing.isAvailableAsync()) await Sharing.shareAsync(uri, { mimeType: "application/json", dialogTitle: "Export My Video Player settings" });
+      else setNotice("Settings export saved to the app cache");
+    } catch (error) { Alert.alert("Export failed", error instanceof Error ? error.message : "Please try again."); }
+  };
+  const importSettings = async () => {
+    try {
+      const file = await DocumentPicker.getDocumentAsync({ type: "application/json", copyToCacheDirectory: true });
+      if (file.canceled || !file.assets[0]) return;
+      const text = await FileSystem.readAsStringAsync(file.assets[0].uri);
+      const settings = normalizeSettings(JSON.parse(text));
+      saveSettings(settings); setDraft(settings); setShowSettings(false); setNotice("Settings imported on this device");
+    } catch (error) { Alert.alert("Import failed", error instanceof Error ? error.message : "Choose a valid My Video Player settings JSON file."); }
+  };
+  return <SafeAreaView style={styles.screen} edges={["top", "left", "right"]}>
+    <StatusBar style="light" />
+    <View style={styles.header}>
+      {currentFolder !== null || (folderMode && browsePath) ? <IconButton name="arrow-back" label="Back" onPress={() => { if (!goBackFolders()) setCurrentFolder(null); }} /> : null}
+      <View style={styles.titleWrap}><Text style={styles.screenTitle}>{screenTitle}</Text></View>
+      <IconButton name="options-outline" label="View options" onPress={openView} /><IconButton name="settings-outline" label="Settings" onPress={() => { setDraft(data.settings); setShowSettings(true); }} />
+    </View>
+    {notice ? <View style={styles.notice}><Text style={styles.noticeText}>{notice}</Text><Pressable onPress={() => setNotice("")}><Ionicons name="close" size={16} color={C.secondary} /></Pressable></View> : null}
+    {scanProgress ? <View style={styles.notice}><ActivityIndicator size="small" color={C.blue} /><Text numberOfLines={1} style={styles.noticeText}>Scanning {scanProgress.foldersScanned} folders · {scanProgress.currentPath}</Text></View> : null}
+    {!loaded ? <View style={styles.center}><ActivityIndicator color={C.blue} /></View> : !scanned ? <View style={styles.emptyState}>
+      <View style={styles.emptyGlyph}><Ionicons name="play" size={38} color={C.blue} /></View><Text style={styles.emptyTitle}>Your videos, kept local.</Text>
+      <Text style={styles.emptyBody}>Scan this device to find videos already stored on it. My Video Player plays them directly—your media never leaves your device.</Text>
+      {Platform.OS === "web" ? <Text style={styles.permissionHint}>Device scanning and playback require the Android app.</Text> : null}
+      <Pressable onPress={() => void scan()} disabled={busy || Platform.OS === "web"} style={[styles.primaryButton, (busy || Platform.OS === "web") && styles.disabledButton]}>{busy ? <ActivityIndicator color="#fff" /> : <Ionicons name="scan-outline" size={19} color="#fff" />}<Text style={styles.primaryButtonText}>{busy ? "Scanning…" : "Scan this device"}</Text></Pressable>
+      {Platform.OS === "android" ? <Pressable onPress={() => void scanFolder()} disabled={busy} style={styles.secondaryScanButton}><Ionicons name="folder-open-outline" size={17} color={C.blue} /><Text style={styles.secondaryScanText}>Choose a storage folder</Text></Pressable> : null}
+      <Text style={styles.supportCaption}>Android may block broad drive roots, Downloads and protected Android folders. Folders mode lists roots only when Android exposes their file paths.</Text>
+    </View> : folderView ? <FlatList
+      key={`folders-${data.settings.layout}`} data={folderMode && !browsePath ? sortFolderRows(storageRoots) : sortFolderRows(visibleFolders)} keyExtractor={(item) => item.id} numColumns={data.settings.layout === "grid" ? 2 : 1}
+      contentContainerStyle={[styles.listContent, styles.listFill, !visibleFolders.length && styles.emptyList]} columnWrapperStyle={data.settings.layout === "grid" ? styles.gridRow : undefined}
+      refreshControl={<RefreshControl refreshing={busy} onRefresh={() => void scan(false)} tintColor={C.blue} progressBackgroundColor={C.surface} />}
+      renderItem={({ item }) => <FolderCard folder={item} layout={data.settings.layout} lastPlayed={item.videos.some((video) => data.lastPlayedByFolder[video.albumId ?? "device"] === video.id)} unplayed={item.videos.filter((video) => data.marks[video.id] === "new" || (!data.playedAt[video.id] && data.marks[video.id] !== "finished" && data.marks[video.id] !== "lastPlayed")).length} onPress={() => folderMode ? setBrowsePath(item.path ?? null) : openFolder(item)} />}
+      ListEmptyComponent={<EmptyResults title="No video folders" detail="Folders appear when Android's media library contains videos." />}
+    /> : <FlatList
+      key={`videos-${data.settings.layout}`} data={folderMode && browsePath ? directBrowseVideos : folderVideos} keyExtractor={(item) => item.id} numColumns={data.settings.layout === "grid" ? 2 : 1}
+      contentContainerStyle={[styles.listContent, styles.listFill, !(folderMode && browsePath ? directBrowseVideos.length || browseChildren.length : folderVideos.length) && styles.emptyList]} columnWrapperStyle={data.settings.layout === "grid" ? styles.gridRow : undefined}
+      refreshControl={<RefreshControl refreshing={busy} onRefresh={() => void scan(false)} tintColor={C.blue} progressBackgroundColor={C.surface} />}
+      ListHeaderComponent={folderMode && browsePath && (browseChildren.length > 0 || directBrowseVideos.length > 0) ? <View>{browseChildren.length ? <><Text style={[styles.folderVideosLabel, { marginTop: 0 }]}>Folders</Text>{sortFolderRows(browseChildren).map((folder) => <FolderCard key={folder.id} folder={folder} layout={data.settings.layout} lastPlayed={folder.videos.some((video) => data.lastPlayedByFolder[video.albumId ?? "device"] === video.id)} unplayed={folder.videos.filter((video) => !data.playedAt[video.id] && data.marks[video.id] !== "finished").length} onPress={() => setBrowsePath(folder.path ?? null)} />)}</> : null}{directBrowseVideos.length ? <Text style={[styles.folderVideosLabel, !browseChildren.length && { marginTop: 0 }]}>Videos</Text> : null}</View> : currentFolder !== null ? <View>{data.settings.mode === "folders" && openedChildFolders.length ? <><Text style={styles.folderVideosLabel}>Folders</Text>{openedChildFolders.map((folder) => <FolderCard key={folder.id} folder={folder} layout={data.settings.layout} lastPlayed={folder.videos.some((video) => data.lastPlayedByFolder[video.albumId ?? "device"] === video.id)} unplayed={folder.videos.filter((video) => data.marks[video.id] === "new" || (!data.playedAt[video.id] && data.marks[video.id] !== "finished" && data.marks[video.id] !== "lastPlayed")).length} onPress={() => openFolder(folder)} />)}</> : null}<Text style={styles.folderVideosLabel}>Videos</Text></View> : undefined}
+      renderItem={({ item }) => <VideoCard video={item} layout={data.settings.layout} settings={data.settings} playedAt={data.playedAt[item.id]} progress={data.progress[item.id]} mark={data.marks[item.id]} selected={selectedIds.includes(item.id)} lastPlayed={data.lastPlayedByFolder[item.albumId ?? "device"] === item.id} onLongPress={() => toggleSelection(item)} onMetadata={receiveVideoMetadata} onPress={() => { if (selectedIds.length) { toggleSelection(item); return; } setSelectedVideo(item); }} /> }
+      ListEmptyComponent={folderMode && browsePath && browseChildren.length ? undefined : currentFolder !== null ? <EmptyResults title="No videos found in this folder" detail={`Looked for folder key: ${currentFolder}. ${folderEmptyReason}`} /> : folderMode && browsePath ? undefined : <EmptyResults title="No videos here" detail="Try another folder or scan the device again." action="Scan again" onAction={() => void scan()} />}
+    />}
+    {scanned && !folderView && data.settings.fields.path ? <View style={[styles.pathBar, { bottom: selectedIds.length ? 68 : 0 }]}><Ionicons name="folder-open-outline" size={14} color={C.folder} /><Text numberOfLines={1} style={styles.pathText}>{folderMode ? browsePath ?? "/storage" : folderVideos[0]?.folderPath ?? current?.title ?? "On this device"}</Text></View> : null}
+    {scanned && selectedIds.length ? <View style={styles.bottomBar}><View style={{ flexDirection: "row", gap: 9 }}>
+      <IconButton name="checkbox-outline" label="Select all" onPress={() => setSelectedIds((folderMode ? directBrowseVideos : folderVideos).map((video) => video.id))} />
+      <IconButton name="move-outline" label="Move" onPress={() => void transferSelected("move")} />
+      <IconButton name="copy-outline" label="Copy" onPress={() => void transferSelected("copy")} />
+      <IconButton name="flag-outline" label="Mark as" onPress={() => Alert.alert("Mark as", "Choose a state for the selected videos.", [{ text: "Last played", onPress: () => markSelected("lastPlayed") }, { text: "Finished", onPress: () => markSelected("finished") }, { text: "New", onPress: () => markSelected("new") }, { text: "None", onPress: () => markSelected(null) }, { text: "Cancel", style: "cancel" }])} />
+      {selectedIds.length === 1 ? <IconButton name="pencil-outline" label="Rename" onPress={renameNotice} /> : null}
+      <IconButton name="trash-outline" label="Delete" onPress={deleteSelected} />
+      <IconButton name="close" label="Clear selection" onPress={() => setSelectedIds([])} />
+    </View><Text style={styles.bottomCount}>{selectedIds.length} selected</Text><View style={{ flexDirection: "row", gap: 7 }}></View></View> : null}
+
+    <Modal visible={showView} transparent animationType="fade" onRequestClose={closeView} statusBarTranslucent>
+      <View style={styles.viewBackdrop}><Pressable style={StyleSheet.absoluteFill} onPress={closeView} /><View style={styles.viewCard}>
+        <ScrollView contentContainerStyle={styles.viewContent}>
+          <View style={styles.viewModeLayout}>
+            <View style={styles.modeGroup}><Text style={styles.viewHeading}>View Mode</Text><View style={styles.iconOptions}>{MODE_OPTIONS.map((item) => { const color = draft.mode === item.key ? C.blue : C.secondary; return <Pressable key={item.key} onPress={() => setDraft((value) => ({ ...value, mode: item.key }))} style={styles.iconOption}>{item.key === "all" ? <View style={styles.allFoldersGlyph}><MCI name="folder-outline" size={23} color={color} /><Text style={[styles.allFoldersGlyphText, { color }]}>ALL</Text></View> : <MCI name={item.key === "files" ? "file-document-outline" : "folder-open-outline"} size={23} color={color} />}<Text numberOfLines={1} adjustsFontSizeToFit style={[styles.iconOptionText, draft.mode === item.key && styles.optionSelected]}>{item.label}</Text></Pressable>; })}</View></View>
+            <View style={styles.verticalDivider} />
+            <View style={styles.layoutGroup}><Text style={styles.viewHeading}>Layout</Text><View style={styles.iconOptions}>{LAYOUT_OPTIONS.map((item) => <Pressable key={item.key} onPress={() => setDraft((value) => ({ ...value, layout: item.key }))} style={styles.iconOption}><MCI name={item.key === "list" ? "view-headline" : "view-grid-outline"} size={23} color={draft.layout === item.key ? C.blue : C.secondary} /><Text numberOfLines={1} style={[styles.iconOptionText, draft.layout === item.key && styles.optionSelected]}>{item.label}</Text></Pressable>)}</View></View>
+          </View>
+          <View style={styles.viewSection}><Text style={styles.viewHeading}>Sort</Text><View style={styles.sortIconGrid}>{SORT_OPTIONS.map((option) => <Pressable key={option.key} onPress={() => setDraft((value) => ({ ...value, sort: option.key }))} style={styles.sortIconOption}><SortGlyph sort={option.key} color={draft.sort === option.key ? C.blue : C.secondary} /><Text style={[styles.sortIconLabel, draft.sort === option.key && styles.optionSelected]}>{option.label}</Text></Pressable>)}</View>
+            <View style={styles.directionControl}><Text style={styles.directionCaption}>Direction</Text><View style={styles.segmented}>{(SORT_OPTIONS.find((option) => option.key === draft.sort) ?? SORT_OPTIONS[0]).directions.map((direction, index) => <Pressable key={direction} onPress={() => setDraft((value) => ({ ...value, ascending: index === 0 }))} style={[styles.segment, draft.ascending === (index === 0) && styles.segmentOn]}><Ionicons name={index === 0 ? "arrow-up" : "arrow-down"} size={14} color={draft.ascending === (index === 0) ? C.blue : C.secondary} /><Text style={[styles.segmentText, draft.ascending === (index === 0) && styles.optionSelected]}>{draft.sort === "status" ? (index === 0 ? "Last played first" : "New first") : direction}</Text></Pressable>)}</View></View>
+          </View>
+          <Pressable style={styles.disclosure} onPress={() => setFieldsOpen((value) => !value)}><Text style={styles.viewHeading}>Fields</Text><Ionicons name={fieldsOpen ? "chevron-up" : "chevron-down"} size={18} color={C.text} /></Pressable>
+          {fieldsOpen ? <View style={styles.checkGrid}>{FIELDS.map((field) => <Pressable key={field.key} style={styles.checkItem} onPress={() => setDraft((value) => ({ ...value, fields: { ...value.fields, [field.key]: !value.fields[field.key] } }))}><View style={[styles.checkbox, draft.fields[field.key] && styles.checkboxOn]}>{draft.fields[field.key] ? <Ionicons name="checkmark" size={14} color="#fff" /> : null}</View><Text style={styles.checkText}>{field.key === "playTime" ? "Played time" : field.label}</Text></Pressable>)}</View> : null}
+          <Pressable style={[styles.disclosure, styles.advancedDisclosure]} onPress={() => setAdvancedOpen((value) => !value)}><Text style={styles.viewHeading}>Advanced</Text><Ionicons name={advancedOpen ? "chevron-up" : "chevron-down"} size={18} color={C.text} /></Pressable>
+          {advancedOpen ? <View style={styles.advancedRows}><ToggleRow label="Display length over thumbnail" value={draft.displayLengthOnThumbnail} onPress={() => setDraft((value) => ({ ...value, displayLengthOnThumbnail: !value.displayLengthOnThumbnail }))} /><ToggleRow label="Show hidden files and folders" value={draft.showHidden} onPress={() => setDraft((value) => ({ ...value, showHidden: !value.showHidden }))} /><ToggleRow label="Recognise .nomedia" value={draft.recognizeNomedia} onPress={() => setDraft((value) => ({ ...value, recognizeNomedia: !value.recognizeNomedia }))} /></View> : null}
+        </ScrollView><View style={styles.viewFooter}><Pressable onPress={closeView}><Text style={styles.viewCancel}>Cancel</Text></Pressable><Pressable onPress={saveView}><Text style={styles.viewDone}>Done</Text></Pressable></View>
+      </View></View>
+    </Modal>
+
+    <Modal visible={showSettings} animationType="slide" onRequestClose={() => setShowSettings(false)} statusBarTranslucent><SafeAreaView style={styles.modalScreen} edges={["top", "bottom"]}>
+      <View style={styles.modalHeader}><Text style={styles.modalTitle}>Settings</Text><Pressable onPress={() => setShowSettings(false)}><Ionicons name="close" size={22} color={C.secondary} /></Pressable></View>
+      <ScrollView contentContainerStyle={styles.modalContent}><SectionTitle>Storage access</SectionTitle><Text style={styles.rowDetail}>{allFilesGranted ? "All files access is granted. The direct scan can search exposed internal, SD-card and USB storage paths." : "All files access is not granted. Device scanning will use Android’s media index and saved folder grants."}</Text>{Platform.OS === "android" && Number(Platform.Version) >= 30 ? <Pressable style={styles.transferCard} onPress={() => { void openAllFilesAccessSettings(); }}><View style={{ flex: 1 }}><Text style={styles.rowTitle}>{allFilesGranted ? "Review All files access" : "Allow All files access"}</Text><Text style={styles.rowDetail}>Opens Android Settings. Return here to refresh the permission status.</Text></View><Ionicons name="chevron-forward" size={18} color={C.blue} /></Pressable> : Platform.OS === "android" ? <Text style={styles.rowDetail}>Direct All files access requires Android 11 or later.</Text> : null}
+        <Pressable style={styles.transferCard} onPress={() => { setShowSettings(false); setTimeout(() => { void scan(true, "Rescanning the library because you requested it."); }, 0); }}><View style={styles.transferIcon}><Ionicons name="refresh-outline" size={21} color={C.blue} /></View><View style={{ flex: 1 }}><Text style={styles.rowTitle}>Rescan now</Text><Text style={styles.rowDetail}>Refresh the saved library from accessible storage.</Text></View><Ionicons name="chevron-forward" size={18} color={C.blue} /></Pressable>
+        <Pressable style={styles.transferCard} onPress={openExtensionRegistry}><View style={{ flex: 1 }}><Text style={styles.rowTitle}>File extensions</Text><Text style={styles.rowDetail}>Select file extensions for folder scanning.</Text></View><Ionicons name="chevron-forward" size={18} color={C.blue} /></Pressable>
+        <View style={styles.settingsSectionHeader}><SectionTitle>Granted folders</SectionTitle><Pressable style={styles.outlineButton} onPress={() => void scanFolder()} disabled={busy}><Text style={styles.outlineText}>Add folder</Text></Pressable></View>
+        {grantedFolders.length ? grantedFolders.map((grant) => <View key={grant.uri} style={styles.transferCard}><View style={{ flex: 1 }}><Text style={styles.rowTitle}>{grant.name}</Text><Text style={styles.rowDetail} numberOfLines={2}>{grant.uri}</Text><Text style={styles.rowDetail}>{grant.videos.length} saved video results</Text></View><Pressable accessibilityRole="button" accessibilityLabel={`Remove ${grant.name}`} style={styles.outlineButton} onPress={() => { const remaining = grantedFoldersRef.current.filter((item) => item.uri !== grant.uri); const removed = new Set(grant.videos.map((video) => video.id)); const nextVideos = videosRef.current.filter((video) => !removed.has(video.id)); const nextFolders = foldersRef.current.map((folder) => ({ ...folder, videos: folder.videos.filter((video) => !removed.has(video.id)) })).filter((folder) => folder.videos.length > 0); commitLibrary(nextVideos, nextFolders, remaining); }}><Text style={styles.outlineText}>Remove</Text></Pressable></View>) : <Text style={styles.rowDetail}>No saved folders.</Text>}
+        <SectionTitle>Player tap diagnostics</SectionTitle><Text style={styles.rowDetail}>Zone: {lastPlayerTap.zone} · taps: {lastPlayerTap.tapCount} · controls read: {lastPlayerTap.controlsRead ? "visible" : "hidden"} · handler: {lastPlayerTap.handler}</Text>
+        <SectionTitle>View and sort diagnostics</SectionTitle><Text style={styles.rowDetail}>Mode: {data.settings.mode} · Sort: {data.settings.sort} · Direction: {data.settings.ascending ? "ascending" : "descending"}</Text><Text style={styles.rowDetail}>First sort values: {sortDiagnostics.text}</Text>
+        <SectionTitle>Last folder scan diagnostics</SectionTitle>
+        <View style={styles.transferCard}><View style={{ flex: 1 }}><Text style={styles.rowTitle}>Last folder tapped</Text><Text style={styles.rowDetail}>Key: {lastFolderTap.key || "(none)"} · videos found: {lastFolderTap.videoCount}</Text><Text style={styles.rowDetail}>Opened-folder rows: {lastFolderTap.rowCount} · type: {lastFolderTap.rowType}</Text>{lastFolderTap.rowCount === 0 ? <Text style={styles.rowDetail}>Empty reason: {lastFolderTap.emptyReason}</Text> : null}</View></View>
+        {lastFolderScanDebug.length ? <><View style={styles.transferCard}><View style={{ flex: 1 }}><Text style={styles.rowTitle}>Picker: {lastFolderScanDebug[0].pickerResult}</Text><Text style={styles.rowDetail}>Root URI: {lastFolderScanDebug[0].rootUri ?? "(none)"}</Text><Text style={styles.rowDetail}>Stage reached: {lastFolderScanDebug[0].stage}</Text><Text style={styles.rowDetail}>First error: {lastFolderScanDebug[0].firstError ?? "none"}</Text></View></View>{lastFolderScanDebug.slice(1).map((item, index) => <View key={`${item.folder}-${index}`} style={styles.transferCard}><View style={{ flex: 1 }}><Text style={styles.rowTitle}>{item.folder}</Text><Text style={styles.rowDetail}>Entries {item.entriesSeen} · folders entered {item.foldersEntered} · matched {item.filesMatched}</Text><Text style={styles.rowDetail}>Dropped: {Object.entries(item.dropped).map(([reason, count]) => `${reason} (${count})`).join("; ") || "none"}</Text></View></View>)}</> : <Text style={styles.rowDetail}>No folder scan diagnostics yet. Run Add folder to record the latest scan.</Text>}
+        <SectionTitle>Import / Export settings</SectionTitle>
+        <View style={styles.transferCard}><View style={styles.transferIcon}><Ionicons name="download-outline" size={21} color={C.blue} /></View><View style={{ flex: 1 }}><Text style={styles.rowTitle}>Import settings</Text><Text style={styles.rowDetail}>Restore preferences from a My Video Player JSON file</Text></View><Pressable style={styles.outlineButton} onPress={() => void importSettings()}><Text style={styles.outlineText}>Import</Text></Pressable></View>
+        <View style={styles.transferCard}><View style={styles.transferIcon}><Ionicons name="share-outline" size={21} color={C.blue} /></View><View style={{ flex: 1 }}><Text style={styles.rowTitle}>Export settings</Text><Text style={styles.rowDetail}>Share a backup of these preferences</Text></View><Pressable style={styles.outlineButton} onPress={() => void exportSettings()}><Text style={styles.outlineText}>Export</Text></Pressable></View>
+        <View style={styles.privacyCard}><Ionicons name="shield-checkmark-outline" size={19} color={C.blue} /><Text style={styles.privacyCopy}>Preferences and playback history stay on this device.</Text></View>
+      </ScrollView><View style={styles.modalActions}><Pressable style={styles.cancelButton} onPress={() => { setDraft(data.settings); setShowSettings(false); }}><Text style={styles.cancelText}>Cancel</Text></Pressable><Pressable style={styles.primaryButton} onPress={() => { saveSettings(normalizeSettings(draft)); setShowSettings(false); setNotice("Saved successfully"); setTimeout(() => setNotice(""), 1800); }}><Text style={styles.primaryButtonText}>Done</Text></Pressable></View>
+    </SafeAreaView></Modal>
+    <Modal visible={showExtensionRegistry} animationType="slide" onRequestClose={closeExtensionRegistry}>
+      <SafeAreaView style={styles.registryScreen} edges={["top", "left", "right", "bottom"]}>
+        <View style={styles.registryHeader}><Pressable onPress={closeExtensionRegistry} style={styles.registryBack}><Ionicons name="arrow-back" size={23} color={C.text} /></Pressable><Text style={styles.registryTitle}>File extensions</Text></View>
+        <FlatList data={[...data.settings.extensions].sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }))} keyExtractor={(item) => item} contentContainerStyle={styles.registryList} renderItem={({ item }) => { const selected = selectedExtensions.includes(item); return <Pressable onPress={() => setSelectedExtensions((current) => selected ? current.filter((value) => value !== item) : [...current, item])} style={[styles.registryRow, selected && styles.registryRowSelected]}><Text style={styles.registryRowText}>{item.toUpperCase()}</Text>{selected ? <Ionicons name="checkmark" size={19} color={C.blue} /> : null}</Pressable>; }} ListEmptyComponent={<Text style={styles.registryEmpty}>No extensions in the list.</Text>} />
+        <View style={styles.registryBottom}><Pressable onPress={() => { setRegistryAddText(""); setRegistryError(""); setShowAddExtension(true); }}><Text style={styles.registryAction}>ADD</Text></Pressable><Pressable disabled={!selectedExtensions.length} onPress={removeRegistryExtensions}><Text style={[styles.registryAction, !selectedExtensions.length && styles.registryActionDisabled]}>REMOVE</Text></Pressable><Pressable accessibilityLabel="Restore default extensions" onPress={restoreDefaultExtensions} style={styles.registryRestore}><Ionicons name="refresh-outline" size={20} color={C.blue} /></Pressable></View>
+        <Modal visible={showAddExtension} transparent animationType="fade" onRequestClose={() => setShowAddExtension(false)}>
+          <View style={styles.registryDialogBackdrop}><View style={styles.registryDialog}><Text style={styles.registryDialogTitle}>Add extension</Text><TextInput value={registryAddText} onChangeText={(value) => { setRegistryAddText(value); setRegistryError(""); }} placeholder="e.g. mp4" placeholderTextColor={C.tertiary} autoCapitalize="none" autoCorrect={false} maxLength={12} style={styles.registryInput} onSubmitEditing={addRegistryExtension} /><Text style={styles.registryDialogHint}>Use 1–12 letters or digits; do not include a dot.</Text>{registryError ? <Text style={styles.registryError}>{registryError}</Text> : null}<View style={styles.registryDialogActions}><Pressable onPress={() => setShowAddExtension(false)}><Text style={styles.registryCancel}>Cancel</Text></Pressable><Pressable onPress={addRegistryExtension}><Text style={styles.registryAction}>Add</Text></Pressable></View></View></View>
+        </Modal>
+      </SafeAreaView>
+    </Modal>
+    {selectedVideo ? <PlayerModal key={selectedVideo.id} video={selectedVideo} resumeAt={data.progress[selectedVideo.id] ?? 0} playlist={folderVideos} onClose={() => setSelectedVideo(null)} onSelect={selectPlayerVideo} onProgress={persistProgress} onPlaybackStarted={markPlayed} onTapDiagnostic={setLastPlayerTap} /> : null}
+  </SafeAreaView>;
+}
+
+const styles = StyleSheet.create({
+  screen: { flex: 1, backgroundColor: C.background },
+  folderVideosLabel: { color: C.blue, fontSize: 11, fontWeight: "700", letterSpacing: 0.6, marginHorizontal: 18, marginTop: 12, marginBottom: 7 },
+  header: { height: 62, flexDirection: "row", alignItems: "center", paddingHorizontal: 16, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: C.line, gap: 7 },
+  brandMark: { width: 32, height: 32, borderRadius: 11, backgroundColor: C.blueSoft, alignItems: "center", justifyContent: "center", marginRight: 3 },
+  titleWrap: { flex: 1, minWidth: 0 }, screenTitle: { color: C.text, fontSize: 21, fontWeight: "700", letterSpacing: -0.4 }, headerCaption: { color: C.tertiary, fontSize: 11, marginTop: 1 },
+  iconButton: { width: 40, height: 40, alignItems: "center", justifyContent: "center", borderRadius: 14 },
+  subhead: { height: 48, paddingHorizontal: 18, flexDirection: "row", alignItems: "center", justifyContent: "space-between" }, subheadText: { color: C.secondary, fontSize: 13, fontWeight: "600" },
+  layoutButtons: { flexDirection: "row", backgroundColor: C.surface, padding: 3, borderRadius: 10 }, layoutButton: { width: 34, height: 29, alignItems: "center", justifyContent: "center", borderRadius: 7 }, layoutButtonOn: { backgroundColor: C.blueSoft },
+  notice: { position: "absolute", zIndex: 30, top: 70, alignSelf: "center", marginHorizontal: 16, maxWidth: "90%", paddingHorizontal: 15, paddingVertical: 11, borderRadius: 14, backgroundColor: "#303034", flexDirection: "row", alignItems: "center", gap: 8, elevation: 8 }, noticeText: { color: C.secondary, fontSize: 12, flex: 1 },
+  emptyState: { flex: 1, alignItems: "center", justifyContent: "center", paddingHorizontal: 32, paddingBottom: 45 }, emptyGlyph: { width: 84, height: 84, borderRadius: 27, borderWidth: 1, borderColor: C.line, backgroundColor: C.surface, alignItems: "center", justifyContent: "center", marginBottom: 24 },
+  emptyTitle: { color: C.text, fontSize: 22, fontWeight: "700", letterSpacing: -0.3, textAlign: "center" }, emptyBody: { maxWidth: 330, color: C.secondary, fontSize: 14, lineHeight: 21, textAlign: "center", marginTop: 10 }, permissionHint: { color: C.blue, textAlign: "center", fontSize: 12, marginTop: 14 }, secondaryScanButton: { minHeight: 42, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 7, marginTop: 9, paddingHorizontal: 16 }, secondaryScanText: { color: C.blue, fontSize: 13, fontWeight: "600" },
+  primaryButton: { minHeight: 48, paddingHorizontal: 20, borderRadius: 13, backgroundColor: C.blue, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 9 }, disabledButton: { opacity: 0.55 }, primaryButtonText: { color: "#fff", fontSize: 14, fontWeight: "700" }, supportCaption: { color: C.tertiary, fontSize: 11, marginTop: 13 }, center: { flex: 1, alignItems: "center", justifyContent: "center" },
+  listContent: { paddingHorizontal: 16, paddingBottom: 54 }, listFill: { flexGrow: 1 }, emptyList: { flexGrow: 1, justifyContent: "center" }, gridRow: { gap: 12 },
+  folderCard: { minHeight: 78, flex: 1, flexDirection: "row", alignItems: "center", gap: 13, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: C.line, paddingVertical: 14 }, folderGridCard: { maxWidth: "49%", minHeight: 128, alignItems: "flex-start", backgroundColor: C.surface, borderWidth: 1, borderColor: C.line, borderRadius: 16, padding: 13, flexDirection: "column", gap: 9 }, folderGlyph: { width: 44, height: 44, borderRadius: 14, backgroundColor: C.blueSoft, alignItems: "center", justifyContent: "center", position: "relative" }, folderCountBadge: { position: "absolute", right: -5, top: -5, minWidth: 17, height: 17, borderRadius: 9, paddingHorizontal: 4, backgroundColor: C.red, alignItems: "center", justifyContent: "center" }, folderCountText: { color: "#fff", fontSize: 9, fontWeight: "800" }, folderTitle: { color: C.text, fontSize: 14, fontWeight: "600", marginBottom: 3 }, folderMetaRow: { flexDirection: "row", alignItems: "center", gap: 7, marginTop: 3 }, folderCountLabel: { color: C.secondary, fontSize: 10 }, folderSizeChip: { overflow: "hidden", color: C.secondary, fontSize: 9, backgroundColor: C.chip, paddingHorizontal: 6, paddingVertical: 3, borderRadius: 6 }, folderPath: { color: C.tertiary, fontSize: 9, marginTop: 3 },
+  rowTitle: { color: C.text, fontSize: 12, fontWeight: "600" }, rowDetail: { color: C.secondary, fontSize: 11, lineHeight: 16, marginTop: 3 }, videoRow: { minHeight: 86, flexDirection: "row", alignItems: "center", borderBottomWidth: StyleSheet.hairlineWidth, borderColor: C.line, paddingVertical: 11, gap: 12 }, listThumb: { width: 94, height: 62, backgroundColor: C.raised, borderRadius: 11, borderWidth: 1, borderColor: C.line, alignItems: "center", justifyContent: "center" },
+  gridVideo: { width: "48%", marginBottom: 18 }, gridThumb: { aspectRatio: 1.55, backgroundColor: C.raised, borderRadius: 13, borderWidth: 1, borderColor: C.line, alignItems: "center", justifyContent: "center", position: "relative", overflow: "hidden" }, durationBadge: { position: "absolute", right: 6, bottom: 6, backgroundColor: "rgba(0,0,0,0.78)", paddingHorizontal: 6, paddingVertical: 3, borderRadius: 5 }, durationText: { color: "#fff", fontSize: 9, fontWeight: "600" }, lastDot: { position: "absolute", top: 7, left: 7, width: 8, height: 8, borderRadius: 6, backgroundColor: C.blue }, gridTitle: { color: C.text, fontSize: 12, lineHeight: 17, fontWeight: "600", marginTop: 8 }, gridMeta: { color: C.secondary, fontSize: 10, marginTop: 4 }, lastPlayed: { color: C.blue, fontWeight: "700" },
+  noResults: { alignItems: "center", padding: 28, gap: 8 }, noResultsTitle: { color: C.text, fontSize: 15, fontWeight: "600", marginTop: 5 }, noResultsCopy: { color: C.secondary, fontSize: 12, textAlign: "center", lineHeight: 18, maxWidth: 280 },
+  bottomBar: { position: "absolute", bottom: 0, left: 0, right: 0, minHeight: 68, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: C.line, backgroundColor: C.background, paddingHorizontal: 20, flexDirection: "row", alignItems: "center", justifyContent: "space-between" }, bottomCount: { color: C.text, fontSize: 12, fontWeight: "600" }, bottomCaption: { color: C.tertiary, fontSize: 10 }, refreshButton: { height: 38, paddingHorizontal: 13, borderRadius: 11, flexDirection: "row", alignItems: "center", gap: 7, backgroundColor: C.blueSoft }, refreshText: { color: C.blue, fontSize: 12, fontWeight: "700" },
+  modalScreen: { flex: 1, backgroundColor: C.background }, modalHeader: { height: 58, paddingHorizontal: 20, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: C.line, flexDirection: "row", justifyContent: "space-between", alignItems: "center" }, modalTitle: { color: C.text, fontSize: 19, fontWeight: "700" }, modalContent: { paddingHorizontal: 18, paddingTop: 18, paddingBottom: 26, gap: 11 },
+  modeLayoutRow: { flexDirection: "row", gap: 14, marginBottom: 8 }, modeLayoutColumn: { flex: 1, alignItems: "flex-start", gap: 7 }, sectionTitle: { color: C.secondary, fontSize: 11, fontWeight: "700", letterSpacing: 1, textTransform: "uppercase", marginTop: 5, marginBottom: 3 }, pill: { minHeight: 33, borderWidth: 1, borderColor: C.line, backgroundColor: C.surface, borderRadius: 10, paddingHorizontal: 11, justifyContent: "center", alignItems: "center" }, pillSelected: { backgroundColor: C.blueSoft, borderColor: C.blue }, pillText: { color: C.secondary, fontSize: 11, fontWeight: "600" }, pillTextSelected: { color: C.blue },
+  sortGrid: { flexDirection: "row", flexWrap: "wrap", gap: 7 }, sortOption: { minWidth: "30%", flexGrow: 1, minHeight: 39, paddingHorizontal: 8, borderRadius: 10, borderWidth: 1, borderColor: C.line, backgroundColor: C.surface, alignItems: "center", justifyContent: "center" }, sortOptionOn: { borderColor: C.blue, backgroundColor: C.blueSoft }, sortLabel: { color: C.secondary, fontSize: 11, fontWeight: "500" }, sortLabelOn: { color: C.blue, fontWeight: "700" }, directionRow: { flexDirection: "row", alignItems: "center", gap: 7, flexWrap: "wrap", marginBottom: 4 },
+  disclosure: { minHeight: 39, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: C.line, flexDirection: "row", alignItems: "center", justifyContent: "space-between" }, checkGrid: { flexDirection: "row", flexWrap: "wrap", gap: 10 }, checkItem: { minWidth: "30%", flexDirection: "row", alignItems: "center", gap: 7, paddingVertical: 4 }, checkbox: { width: 17, height: 17, borderRadius: 5, borderWidth: 1, borderColor: C.tertiary, alignItems: "center", justifyContent: "center" }, checkboxOn: { borderColor: C.blue, backgroundColor: C.blue }, checkText: { color: C.secondary, fontSize: 11 },
+  advancedBox: { backgroundColor: C.surface, borderRadius: 13, paddingHorizontal: 12, borderWidth: 1, borderColor: C.line }, toggleRow: { minHeight: 57, flexDirection: "row", alignItems: "center", justifyContent: "space-between", borderBottomWidth: StyleSheet.hairlineWidth, borderColor: C.line, paddingVertical: 9 }, switch: { width: 37, height: 21, borderRadius: 12, backgroundColor: "#333840", padding: 3, justifyContent: "center" }, switchOn: { backgroundColor: C.blue }, knob: { width: 15, height: 15, borderRadius: 8, backgroundColor: "#fff" }, knobOn: { alignSelf: "flex-end" }, capabilityNote: { color: C.tertiary, fontSize: 10, lineHeight: 15, paddingVertical: 9 },
+  modalActions: { paddingHorizontal: 18, paddingVertical: 12, paddingBottom: 14, borderTopWidth: StyleSheet.hairlineWidth, borderColor: C.line, flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 10 }, cancelButton: { minHeight: 46, paddingHorizontal: 18, justifyContent: "center" }, cancelText: { color: C.secondary, fontSize: 13, fontWeight: "600" },
+  playerHeader: { minHeight: 58, flexDirection: "row", alignItems: "center", paddingHorizontal: 10, gap: 8 }, playerInfo: { paddingHorizontal: 20, paddingTop: 22, gap: 7 }, playerMeta: { color: C.secondary, fontSize: 12 }, offlineNote: { color: C.secondary, fontSize: 11, marginTop: 12 }, playerActions: { flexDirection: "row", justifyContent: "center", gap: 32, marginTop: 26 }, skipButton: { width: 78, height: 62, alignItems: "center", justifyContent: "center", gap: 3 }, skipLabel: { color: C.secondary, fontSize: 9 },
+  playerScreen: { flex: 1, backgroundColor: "#000", justifyContent: "center" }, sectionLabel: { height: 20, paddingHorizontal: 18, justifyContent: "center" }, sectionLabelText: { color: C.blue, fontSize: 10, fontWeight: "700", textTransform: "uppercase" }, pathBar: { position: "absolute", bottom: 68, left: 0, right: 0, height: 26, paddingHorizontal: 16, backgroundColor: C.background, flexDirection: "row", alignItems: "center", gap: 7, borderTopWidth: StyleSheet.hairlineWidth, borderColor: C.line }, pathText: { color: C.secondary, flex: 1, fontSize: 10 }, unlockButton: { position: "absolute", top: "48%", alignSelf: "center", zIndex: 5, backgroundColor: "rgba(0,0,0,0.8)", paddingHorizontal: 17, paddingVertical: 11, borderRadius: 20 }, unlockText: { color: "#fff", fontWeight: "700" }, videoViewport: { width: "100%", height: "100%", backgroundColor: "#000", alignItems: "center", justifyContent: "center" }, videoView: { width: "100%", height: "100%" }, playerControls: { ...StyleSheet.absoluteFill, justifyContent: "space-between" }, playerError: { position: "absolute", left: 18, right: 18, top: "36%", padding: 15, borderRadius: 13, backgroundColor: "rgba(35, 18, 20, 0.96)", borderWidth: 1, borderColor: C.red }, playerErrorTitle: { color: "#fff", fontSize: 15, fontWeight: "700", marginBottom: 7 }, playerErrorCopy: { color: "#f3dfe1", fontSize: 11, lineHeight: 16, marginTop: 3 }, playerTop: { width: "100%", paddingHorizontal: 8, paddingBottom: 8, gap: 20, backgroundColor: "rgba(0,0,0,0.38)" }, playerTitleRow: { width: "100%", minHeight: 44, flexDirection: "row", alignItems: "center", gap: 8 }, topActions: { flexDirection: "row", alignItems: "center", justifyContent: "flex-start", gap: 18, minHeight: 60 }, playerActionButton: { width: 60, height: 60, alignItems: "center", justifyContent: "center", position: "relative", overflow: "visible" }, playerActionCircle: { width: 60, height: 60, borderRadius: 30, alignItems: "center", justifyContent: "center", backgroundColor: "#1c1c1e" }, playerActionInactive: { opacity: 0.42 }, abActionGlyph: { alignItems: "center", justifyContent: "center" }, abActionText: { color: "#fff", fontSize: 17, lineHeight: 17, fontWeight: "700" }, speedActionText: { color: "#fff", fontSize: 22, fontWeight: "700" }, longPressTip: { position: "absolute", left: 0, top: 66, zIndex: 50, paddingHorizontal: 15, paddingVertical: 10, borderRadius: 8, backgroundColor: "#eef3e8", elevation: 8 }, longPressTipText: { color: "#202124", fontSize: 14, fontWeight: "500" }, playerTitle: { flex: 1, minWidth: 0, color: "#fff", fontSize: 14, fontWeight: "600" }, quickActions: { alignItems: "center", gap: 18, paddingHorizontal: 18, paddingVertical: 10 }, quickAction: { alignItems: "center", width: 66, gap: 5 }, actionCircle: { width: 42, height: 42, borderRadius: 21, backgroundColor: "rgba(40,40,44,0.92)", alignItems: "center", justifyContent: "center" }, actionActive: { backgroundColor: C.blue }, actionGlyph: { color: "#fff", fontSize: 12, fontWeight: "700" }, actionLabel: { color: "#fff", fontSize: 9 }, playerBottom: { width: "100%", paddingHorizontal: 24, paddingBottom: 18, gap: 12 }, seekRow: { width: "100%", flexDirection: "row", alignItems: "center", gap: 18 }, seekTime: { color: "#fff", fontSize: 16, minWidth: 54, textAlign: "center", fontVariant: ["tabular-nums"] }, transportRow: { width: "100%", flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 8 }, transportCenter: { flexDirection: "row", alignItems: "center", gap: 42, position: "absolute", left: 0, right: 0, justifyContent: "center" }, transportRight: { flexDirection: "row", alignItems: "center", gap: 22 }, transportButton: { width: 44, height: 48, alignItems: "center", justifyContent: "center" }, zoomGlyphFrame: { width: 36, height: 27, borderRadius: 4, borderWidth: 2, borderColor: "#fff", alignItems: "center", justifyContent: "center" }, thumbImage: { ...StyleSheet.absoluteFill, width: "100%", height: "100%", resizeMode: "cover" }, progressTrack: { position: "absolute", bottom: 0, left: 0, right: 0, height: 3, backgroundColor: "rgba(255,255,255,0.35)" }, progressValue: { height: "100%", backgroundColor: C.blue }, selectedItem: { backgroundColor: "#131f31" }, finishedBadge: { position: "absolute", top: 6, left: 6, backgroundColor: C.blue, borderRadius: 5, paddingHorizontal: 5, paddingVertical: 3 }, newBadge: { position: "absolute", top: 6, left: 6, backgroundColor: C.red, borderRadius: 5, paddingHorizontal: 5, paddingVertical: 3 }, newBadgeText: { color: "#fff", fontSize: 8, fontWeight: "800" }, playButton: { width: 54, height: 54, borderRadius: 28, backgroundColor: C.blue, alignItems: "center", justifyContent: "center" }, loopOne: { position: "absolute", color: "#fff", fontSize: 10, fontWeight: "700", right: 0, top: 0 }, loopActionGlyph: { width: 34, height: 34, position: "relative", alignItems: "center", justifyContent: "center" }, playerHint: { position: "absolute", alignSelf: "center", top: "48%", backgroundColor: "rgba(0,0,0,0.75)", paddingHorizontal: 14, paddingVertical: 8, borderRadius: 18 }, playerHintText: { color: "#fff", fontSize: 12 }, abPanel: { position: "absolute", zIndex: 20, right: 16, bottom: 115, width: 245, padding: 13, borderRadius: 14, backgroundColor: "rgba(25,25,27,0.97)" }, zoomPanel: { position: "absolute", zIndex: 21, right: 16, bottom: 115, width: 245, padding: 13, borderRadius: 14, backgroundColor: "rgba(25,25,27,0.97)" }, zoomChoices: { flexDirection: "row", justifyContent: "space-between", gap: 6, marginTop: 12 }, zoomChoice: { flex: 1, paddingVertical: 9, alignItems: "center", borderRadius: 8, backgroundColor: C.raised }, abHeader: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" }, abTitle: { color: "#fff", fontWeight: "700" }, abButtons: { flexDirection: "row", alignItems: "center", justifyContent: "space-around", marginTop: 12 }, abButton: { paddingVertical: 9, paddingHorizontal: 14, borderRadius: 9, backgroundColor: C.raised }, abText: { color: "#fff", fontSize: 12, fontWeight: "600" }, speedLayer: { ...StyleSheet.absoluteFill, zIndex: 30, justifyContent: "center", alignItems: "center", backgroundColor: "rgba(0,0,0,0.48)", paddingHorizontal: 28 }, speedPanel: { padding: 19, borderRadius: 18, backgroundColor: "#202024", gap: 12 }, speedTitle: { color: "#fff", fontSize: 16, fontWeight: "700" }, speedValue: { color: C.blue, fontSize: 22, fontWeight: "700", textAlign: "center" }, speedChips: { flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: 7 }, speedChip: { paddingHorizontal: 10, paddingVertical: 7, borderRadius: 8, backgroundColor: C.chip }, speedChipOn: { backgroundColor: C.blue }, speedChipText: { color: "#fff", fontSize: 11 }, resetSpeed: { color: C.blue, textAlign: "center", fontWeight: "600", paddingVertical: 4 },
+  extensionInputRow: { flexDirection: "row", gap: 8, marginTop: 5, marginBottom: 8 }, textInput: { minHeight: 46, flex: 1, borderRadius: 11, backgroundColor: C.surface, borderWidth: 1, borderColor: C.line, color: C.text, paddingHorizontal: 12, fontSize: 13 }, addButton: { paddingHorizontal: 14, borderRadius: 11, backgroundColor: C.blue, flexDirection: "row", alignItems: "center", gap: 4 }, addButtonText: { color: "#fff", fontWeight: "700", fontSize: 12 }, extensionChips: { flexDirection: "row", flexWrap: "wrap", gap: 7, marginBottom: 18 }, extensionChip: { flexDirection: "row", alignItems: "center", gap: 5, paddingVertical: 7, paddingHorizontal: 9, borderRadius: 10, backgroundColor: C.surface, borderWidth: 1, borderColor: C.line }, extensionText: { color: C.text, fontSize: 11, fontWeight: "600" }, settingsSectionHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 3 },
+  viewBackdrop: { flex: 1, backgroundColor: "rgba(0,0,0,0.68)", justifyContent: "center", alignItems: "center", padding: 18 },
+  viewCard: { width: "100%", maxWidth: 560, maxHeight: "92%", backgroundColor: "#2A2A2C", borderRadius: 22, overflow: "hidden" },
+  viewContent: { paddingHorizontal: 12, paddingTop: 20, paddingBottom: 14 }, viewModeLayout: { flexDirection: "row", gap: 8, alignItems: "stretch", paddingBottom: 17, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: "rgba(255,255,255,0.25)" },
+  viewGroup: { flex: 1 }, modeGroup: { flex: 3, minWidth: 0 }, layoutGroup: { flex: 2, minWidth: 0 }, viewHeading: { color: "#fff", fontSize: 16, fontWeight: "600", marginBottom: 11, letterSpacing: 0, textTransform: "none" }, iconOptions: { flexDirection: "row", flexWrap: "nowrap", gap: 2 }, iconOption: { flex: 1, minWidth: 0, alignItems: "center", gap: 4, paddingVertical: 3 }, iconOptionText: { color: C.secondary, fontSize: 9, textAlign: "center", flexShrink: 0 }, allFoldersGlyph: { width: 25, height: 25, alignItems: "center", justifyContent: "center" }, allFoldersGlyphText: { position: "absolute", bottom: 2, right: -6, backgroundColor: C.background, fontSize: 6, fontWeight: "800", paddingHorizontal: 1 }, optionSelected: { color: C.blue, fontWeight: "700" }, verticalDivider: { width: StyleSheet.hairlineWidth, backgroundColor: "rgba(255,255,255,0.25)", marginVertical: 3 },
+  viewSection: { paddingVertical: 16, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: "rgba(255,255,255,0.25)" }, sortIconGrid: { flexDirection: "row", flexWrap: "wrap", rowGap: 11 }, sortIconOption: { width: "20%", minHeight: 50, alignItems: "center", justifyContent: "center", gap: 4 }, sortIconLabel: { color: C.secondary, fontSize: 9, textAlign: "center" }, directionControl: { flexDirection: "row", alignItems: "center", gap: 10, marginTop: 12 }, directionCaption: { color: C.secondary, fontSize: 11 }, segmented: { flex: 1, flexDirection: "row", borderRadius: 10, backgroundColor: "rgba(0,0,0,0.22)", padding: 3 }, segment: { flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 4, minHeight: 32, borderRadius: 8, paddingHorizontal: 4 }, segmentOn: { backgroundColor: "rgba(74,134,232,0.16)", borderWidth: 1, borderColor: C.blue }, segmentText: { color: C.secondary, fontSize: 9 },
+  advancedRows: { paddingTop: 4 }, advancedDisclosure: { marginTop: 16, paddingTop: 15, minHeight: 55, borderTopWidth: StyleSheet.hairlineWidth, borderColor: "rgba(255,255,255,0.25)" }, viewFooter: { minHeight: 61, flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 26, paddingHorizontal: 22, borderTopWidth: StyleSheet.hairlineWidth, borderColor: "rgba(255,255,255,0.18)" }, viewCancel: { color: "#fff", fontWeight: "700", fontSize: 14 }, viewDone: { color: C.blue, fontWeight: "700", fontSize: 14 },
+  sortGlyphRow: { flexDirection: "row", alignItems: "center", gap: 1, height: 24 }, sortGlyphText: { fontSize: 14, fontWeight: "800", letterSpacing: -0.5 }, sortGlyphStack: { width: 24, height: 24, alignItems: "center", justifyContent: "center" }, glyphPlayOverlay: { position: "absolute", right: -1, bottom: -1, backgroundColor: "#2A2A2C", borderRadius: 6 }, hdGlyph: { width: 25, height: 19, borderWidth: 1.4, borderRadius: 5, alignItems: "center", justifyContent: "center" }, hdGlyphText: { fontSize: 11, fontWeight: "800" }, frameRateGlyph: { height: 24, alignItems: "center", justifyContent: "center" }, frameBars: { height: 7, flexDirection: "row", alignItems: "flex-end", gap: 2, marginTop: -2 }, frameBar: { width: 3, borderRadius: 1 }, advancedLabel: { fontWeight: "400" },
+  registryScreen: { flex: 1, backgroundColor: C.background }, registryHeader: { height: 58, flexDirection: "row", alignItems: "center", gap: 15, paddingHorizontal: 15, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: C.line }, registryBack: { width: 40, height: 42, alignItems: "flex-start", justifyContent: "center" }, registryTitle: { color: C.text, fontSize: 20, fontWeight: "700" }, registryList: { paddingBottom: 8 }, registryRow: { height: 54, flexDirection: "row", justifyContent: "space-between", alignItems: "center", borderBottomWidth: StyleSheet.hairlineWidth, borderColor: C.line, paddingHorizontal: 16 }, registryRowSelected: { backgroundColor: "rgba(74,134,232,0.18)" }, registryRowText: { color: C.text, fontSize: 18, fontWeight: "500", letterSpacing: 0.25, flex: 1 }, registryEmpty: { color: C.secondary, textAlign: "center", marginTop: 45 }, registryBottom: { minHeight: 66, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: C.line, flexDirection: "row", alignItems: "center", justifyContent: "space-around", paddingHorizontal: 25 }, registryAction: { color: C.blue, fontSize: 13, fontWeight: "800", letterSpacing: 0.5, textTransform: "uppercase" }, registryActionDisabled: { opacity: 0.35 }, registryRestore: { width: 44, height: 44, alignItems: "center", justifyContent: "center" }, registryDialogBackdrop: { flex: 1, backgroundColor: "rgba(0,0,0,0.68)", justifyContent: "center", paddingHorizontal: 24 }, registryDialog: { backgroundColor: "#252529", borderRadius: 18, padding: 20 }, registryDialogTitle: { color: "#fff", fontSize: 18, fontWeight: "700", marginBottom: 14 }, registryInput: { minHeight: 46, borderRadius: 10, backgroundColor: C.surface, borderWidth: 1, borderColor: C.line, color: C.text, paddingHorizontal: 12, fontSize: 15 }, registryDialogHint: { color: C.secondary, fontSize: 11, marginTop: 8 }, registryError: { color: "#ff747f", fontSize: 12, marginTop: 8 }, registryDialogActions: { flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 24, marginTop: 22 }, registryCancel: { color: "#fff", fontSize: 14, fontWeight: "700", textTransform: "capitalize" },
+  transferCard: { flexDirection: "row", alignItems: "center", gap: 11, padding: 13, borderRadius: 14, borderWidth: 1, borderColor: C.line, backgroundColor: C.surface, marginBottom: 8 }, transferIcon: { width: 37, height: 37, borderRadius: 12, backgroundColor: C.blueSoft, alignItems: "center", justifyContent: "center" }, outlineButton: { paddingHorizontal: 13, height: 34, justifyContent: "center", borderRadius: 9, borderWidth: 1, borderColor: C.blue }, outlineText: { color: C.blue, fontSize: 11, fontWeight: "700" }, privacyCard: { flexDirection: "row", gap: 9, alignItems: "center", padding: 12, marginTop: 7, backgroundColor: C.blueSoft, borderRadius: 12 }, privacyCopy: { flex: 1, color: C.secondary, fontSize: 11, lineHeight: 16 },
+});
