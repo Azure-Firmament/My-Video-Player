@@ -8,7 +8,7 @@ import { useVideoPlayer, VideoView } from "expo-video";
 import { StatusBar } from "expo-status-bar";
 import { Gesture, GestureDetector, GestureHandlerRootView } from "react-native-gesture-handler";
 import * as NavigationBar from "expo-navigation-bar";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -19,6 +19,7 @@ import {
   Linking,
   Modal,
   Platform,
+  PixelRatio,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -68,10 +69,16 @@ import { getAllFilesStorageRoots, isAllFilesAccessGranted, openAllFilesAccessSet
 
 const ACTION_TIP_AUTO_HIDE_MS = 1000;
 const ACTION_TIP_MIN_AFTER_RELEASE_MS = 500;
+const QUICK_SPEED_LONG_PRESS_MS = 400;
+const QUICK_SPEED_STEP_DISTANCE_DP = 40;
+const QUICK_SPEED_COLLAPSE_MS = 1500;
+const ZOOM_LABEL_HIDE_MS = 1000;
+const QUICK_SPEED_STEPS = [0.25, 0.5, 1, 1.5, 2, 2.5, 3, 4] as const;
+const QUICK_SPEED_START_INDEX = QUICK_SPEED_STEPS.indexOf(2);
 
 type PlayerTapDiagnostic = {
   zone: "left" | "middle" | "right" | "none";
-  gesture: "single" | "double" | "unrecognized";
+  gesture: "single" | "double" | "long-press" | "unrecognized";
   controlsBefore: boolean;
   controlsAfter: boolean;
   handlerRan: boolean;
@@ -82,25 +89,302 @@ type SideTap = { side: "left" | "right"; controlsBefore: boolean; startPosition:
 type SideSeekSequence = { side: "left" | "right"; controlsBefore: boolean; basePosition: number; targetPosition: number; seeks: number };
 
 function setPlayerTime(player: ReturnType<typeof useVideoPlayer>, value: number) { player.currentTime = value; }
-function setPlayerRate(player: ReturnType<typeof useVideoPlayer>, value: number) { player.playbackRate = value; }
+function setPlayerRate(player: ReturnType<typeof useVideoPlayer>, value: number) { if (player.playbackRate !== value) player.playbackRate = value; }
 function setPlayerVolume(player: ReturnType<typeof useVideoPlayer>, value: number) { player.volume = value; }
+type QuickSpeedPillMode = "steps" | "playing" | null;
+type ZoomMode = "fit" | "stretch" | "crop" | "native" | "custom";
+
+class QuickSpeedController {
+  private active = false;
+  private startX = 0;
+  private previousRate: number | null = null;
+  private index = QUICK_SPEED_START_INDEX;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private controlsBefore = false;
+  private locked = false;
+  private tapHandler: ((x: number) => void) | null = null;
+  longPressRecognized = false;
+
+  constructor(
+    private readonly player: ReturnType<typeof useVideoPlayer>,
+    private readonly onDiagnostic: (value: PlayerTapDiagnostic) => void,
+    private readonly setIndex: (value: number) => void,
+    private readonly setPillMode: (value: QuickSpeedPillMode) => void,
+  ) {}
+
+  get isActive() { return this.active; }
+
+  setLocked(locked: boolean) { this.locked = locked; }
+  setTapHandler(handler: ((x: number) => void) | null) { this.tapHandler = handler; }
+  prepareTouch(controlsBefore: boolean) { this.controlsBefore = controlsBefore; this.longPressRecognized = false; }
+  handleTap(x: number) { this.tapHandler?.(x); }
+
+  start(x: number, width: number) {
+    this.longPressRecognized = true;
+    const zone = x < width / 3 ? "left" : x > (width * 2) / 3 ? "right" : "middle";
+    const canStart = this.player.playing && !this.locked;
+    this.onDiagnostic({ zone, gesture: "long-press", controlsBefore: this.controlsBefore, controlsAfter: this.controlsBefore, handlerRan: true, handler: canStart ? "quick-speed-long-press" : this.locked ? "quick-speed-ignored-locked" : "quick-speed-ignored-paused" });
+    if (!canStart || this.active) return;
+    this.active = true;
+    this.startX = x;
+    this.previousRate = this.player.playbackRate;
+    this.index = QUICK_SPEED_START_INDEX;
+    this.setIndex(this.index);
+    this.setPillMode("steps");
+    setPlayerRate(this.player, QUICK_SPEED_STEPS[this.index]);
+    this.scheduleCollapse();
+  }
+
+  move(x: number) {
+    if (!this.active) return;
+    const stepDelta = Math.trunc((x - this.startX) / QUICK_SPEED_STEP_DISTANCE_DP);
+    const nextIndex = Math.max(0, Math.min(QUICK_SPEED_STEPS.length - 1, QUICK_SPEED_START_INDEX + stepDelta));
+    if (nextIndex === this.index) return;
+    this.index = nextIndex;
+    this.setIndex(nextIndex);
+    this.setPillMode("steps");
+    setPlayerRate(this.player, QUICK_SPEED_STEPS[nextIndex]);
+    this.scheduleCollapse();
+  }
+
+  stop() {
+    const wasActive = this.active;
+    this.active = false;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+    const previousRate = this.previousRate;
+    this.previousRate = null;
+    if (wasActive && previousRate !== null) setPlayerRate(this.player, previousRate);
+    this.setPillMode(null);
+  }
+
+  private scheduleCollapse() {
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      if (this.active) this.setPillMode("playing");
+    }, QUICK_SPEED_COLLAPSE_MS);
+  }
+}
+
+function createPlayerGesture(controller: QuickSpeedController, viewportWidth: number, zoom: PlayerZoomController) {
+  const tap = Gesture.Tap().maxDuration(280).maxDistance(14).runOnJS(true)
+    .onTouchesDown((event) => zoom.updateTouchCount(event.numberOfTouches))
+    .onTouchesUp((event) => zoom.updateTouchCount(event.numberOfTouches))
+    .onEnd((event) => { if (!zoom.multiTouchSequence) controller.handleTap(event.x); });
+  const quickSpeed = Gesture.LongPress()
+    .minDuration(QUICK_SPEED_LONG_PRESS_MS)
+    .numberOfPointers(1)
+    .maxDistance(12)
+    .runOnJS(true)
+    .onTouchesDown((event) => zoom.updateTouchCount(event.numberOfTouches))
+    .onTouchesUp((event) => zoom.updateTouchCount(event.numberOfTouches))
+    .onStart((event) => { if (!zoom.multiTouchSequence) controller.start(event.x, viewportWidth); })
+    .onTouchesMove((event) => {
+      const touch = event.allTouches[0];
+      if (touch) controller.move(touch.x);
+    })
+    .onEnd(() => controller.stop())
+    .onFinalize(() => controller.stop());
+  const pinch = Gesture.Pinch().runOnJS(true)
+    .onTouchesDown((event) => zoom.updateTouchCount(event.numberOfTouches))
+    .onTouchesUp((event) => zoom.updateTouchCount(event.numberOfTouches))
+    .onStart((event) => zoom.beginPinch(event.focalX, event.focalY))
+    .onUpdate((event) => zoom.updatePinch(event.scale))
+    .onFinalize(() => zoom.endPinch());
+  const twoFingerPan = Gesture.Pan().minPointers(2).maxPointers(2).minDistance(1).runOnJS(true)
+    .onTouchesDown((event) => zoom.updateTouchCount(event.numberOfTouches))
+    .onTouchesUp((event) => zoom.updateTouchCount(event.numberOfTouches))
+    .onStart(() => zoom.beginPan())
+    .onUpdate((event) => zoom.updatePan(event.translationX, event.translationY));
+  return Gesture.Simultaneous(Gesture.Race(tap, quickSpeed), Gesture.Simultaneous(pinch, twoFingerPan));
+}
+
+class PlayerZoomController {
+  mode: ZoomMode = "fit";
+  customScale = 1;
+  panX = 0;
+  panY = 0;
+  labelVisible = false;
+  labelPercent = 100;
+  multiTouchSequence = false;
+  private touchCount = 0;
+  private viewportWidth = 1;
+  private viewportHeight = 1;
+  private sourceWidthDp = 1;
+  private sourceHeightDp = 1;
+  private density = 1;
+  private pinchActive = false;
+  private pinchScale = 1;
+  private pinchPanX = 0;
+  private pinchPanY = 0;
+  private pinchAnchorX = 0;
+  private pinchAnchorY = 0;
+  private panTranslationX = 0;
+  private panTranslationY = 0;
+  private pinchFocalX = 0;
+  private pinchFocalY = 0;
+  private labelTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(private readonly onChange: (mode: ZoomMode) => void, private readonly onLabel: (visible: boolean, percent: number) => void) {}
+
+  updateTouchCount(count: number) {
+    if (count > 1) this.multiTouchSequence = true;
+    else if (count === 1 && this.touchCount === 0) this.multiTouchSequence = false;
+    this.touchCount = count;
+  }
+
+  setLayout(width: number, height: number, sourceWidth: number, sourceHeight: number, density: number) {
+    this.viewportWidth = Math.max(1, width);
+    this.viewportHeight = Math.max(1, height);
+    this.density = Math.max(1, density);
+    this.sourceWidthDp = sourceWidth > 0 ? sourceWidth / this.density : this.viewportWidth;
+    this.sourceHeightDp = sourceHeight > 0 ? sourceHeight / this.density : this.viewportHeight;
+    this.clampPan();
+    this.updateLabelPercent();
+    if (this.labelVisible) this.onLabel(true, this.labelPercent);
+    this.onChange(this.mode);
+  }
+
+  setMode(mode: ZoomMode) {
+    this.mode = mode;
+    this.panX = 0;
+    this.panY = 0;
+    this.pinchActive = false;
+    this.hideLabelNow();
+    this.onChange(this.mode);
+  }
+
+  cycleMode() {
+    const modes: ZoomMode[] = ["fit", "stretch", "crop", "native", "custom"];
+    this.setMode(modes[(modes.indexOf(this.mode) + 1) % modes.length]);
+  }
+
+  beginPinch(focalX: number, focalY: number) {
+    if (this.pinchActive) return;
+    this.pinchActive = true;
+    this.pinchScale = this.visualScale(this.mode);
+    if (this.mode !== "custom") { this.panX = 0; this.panY = 0; }
+    this.mode = "custom";
+    this.customScale = this.clampScale(this.pinchScale);
+    this.pinchScale = this.customScale;
+    this.pinchPanX = this.panX;
+    this.pinchPanY = this.panY;
+    this.pinchAnchorX = this.panX;
+    this.pinchAnchorY = this.panY;
+    this.panTranslationX = 0;
+    this.panTranslationY = 0;
+    this.pinchFocalX = focalX - this.viewportWidth / 2;
+    this.pinchFocalY = focalY - this.viewportHeight / 2;
+    if (this.labelTimer) clearTimeout(this.labelTimer);
+    this.labelTimer = null;
+    this.labelVisible = true;
+    this.updateLabelPercent();
+    this.onLabel(true, this.labelPercent);
+    this.onChange(this.mode);
+  }
+
+  updatePinch(relativeScale: number) {
+    if (!this.pinchActive) return;
+    const nextScale = this.clampScale(this.pinchScale * relativeScale);
+    const ratio = nextScale / Math.max(0.0001, this.pinchScale);
+    this.customScale = nextScale;
+    this.pinchAnchorX = this.pinchFocalX + (this.pinchPanX - this.pinchFocalX) * ratio;
+    this.pinchAnchorY = this.pinchFocalY + (this.pinchPanY - this.pinchFocalY) * ratio;
+    this.panX = this.pinchAnchorX + this.panTranslationX;
+    this.panY = this.pinchAnchorY + this.panTranslationY;
+    this.clampPan();
+    this.updateLabelPercent();
+    this.onLabel(true, this.labelPercent);
+    this.onChange(this.mode);
+  }
+
+  endPinch() {
+    if (!this.pinchActive) return;
+    this.pinchActive = false;
+    if (this.labelTimer) clearTimeout(this.labelTimer);
+    this.labelTimer = setTimeout(() => {
+      this.labelTimer = null;
+      this.labelVisible = false;
+      this.onLabel(false, this.labelPercent);
+    }, ZOOM_LABEL_HIDE_MS);
+  }
+
+  beginPan() {
+    this.panTranslationX = 0;
+    this.panTranslationY = 0;
+    if (!this.pinchActive) { this.pinchAnchorX = this.panX; this.pinchAnchorY = this.panY; }
+  }
+
+  updatePan(translationX: number, translationY: number) {
+    const bounds = this.panBounds();
+    if (bounds.x <= 0 && bounds.y <= 0) return;
+    this.panTranslationX = translationX;
+    this.panTranslationY = translationY;
+    this.panX = Math.max(-bounds.x, Math.min(bounds.x, this.pinchAnchorX + translationX));
+    this.panY = Math.max(-bounds.y, Math.min(bounds.y, this.pinchAnchorY + translationY));
+    this.onChange(this.mode);
+  }
+
+  dispose() { if (this.labelTimer) clearTimeout(this.labelTimer); this.labelTimer = null; }
+
+  private fitScale() { return Math.min(this.viewportWidth / this.sourceWidthDp, this.viewportHeight / this.sourceHeightDp); }
+  private cropScale() { return Math.max(this.viewportWidth / this.sourceWidthDp, this.viewportHeight / this.sourceHeightDp) / Math.max(0.0001, this.fitScale()); }
+  private visualScale(mode: ZoomMode) {
+    if (mode === "native") return 1 / Math.max(0.0001, this.fitScale());
+    if (mode === "crop") return this.cropScale();
+    if (mode === "stretch") return 1;
+    return mode === "custom" ? this.customScale : 1;
+  }
+  private clampScale(value: number) { return Math.max(1, Math.min(5, value)); }
+  private panBounds() {
+    if (this.mode === "stretch" || this.mode === "fit") return { x: 0, y: 0 };
+    const scale = this.visualScale(this.mode);
+    return {
+      x: Math.max(0, (this.sourceWidthDp * this.fitScale() * scale - this.viewportWidth) / 2),
+      y: Math.max(0, (this.sourceHeightDp * this.fitScale() * scale - this.viewportHeight) / 2),
+    };
+  }
+  private clampPan() {
+    const bounds = this.panBounds();
+    this.panX = Math.max(-bounds.x, Math.min(bounds.x, this.panX));
+    this.panY = Math.max(-bounds.y, Math.min(bounds.y, this.panY));
+  }
+  private updateLabelPercent() { this.labelPercent = Math.max(1, Math.round(this.fitScale() * this.visualScale(this.mode) * 100)); }
+  get renderScale() { return this.visualScale(this.mode); }
+  private hideLabelNow() {
+    if (this.labelTimer) clearTimeout(this.labelTimer);
+    this.labelTimer = null;
+    if (this.labelVisible) this.onLabel(false, this.labelPercent);
+    this.labelVisible = false;
+  }
+}
+
 const playerOrientationQueues = new WeakMap<object, Promise<void>>();
-function flipPlayerOrientation(player: object, fallbackLandscape: boolean, onError: () => void) {
+let videoOrientationQueue = Promise.resolve();
+let pendingVideoOrientationCount = 0;
+function enqueueVideoOrientation(operation: () => Promise<void>): Promise<void> {
+  pendingVideoOrientationCount += 1;
+  const queuedOperation = videoOrientationQueue.catch(() => {}).then(operation);
+  const settledOperation = queuedOperation.finally(() => { pendingVideoOrientationCount = Math.max(0, pendingVideoOrientationCount - 1); });
+  videoOrientationQueue = settledOperation.catch(() => {});
+  return settledOperation;
+}
+function flipPlayerOrientation(player: object, fallbackLandscape: boolean, onError: () => void, isActive: () => boolean) {
   const previous = playerOrientationQueues.get(player) ?? Promise.resolve();
-  const next = previous.catch(() => {}).then(async () => {
+  const next = previous.catch(() => {}).then(() => enqueueVideoOrientation(async () => {
+    if (!isActive()) return;
     const current = await ScreenOrientation.getOrientationAsync();
+    if (!isActive()) return;
     const isLandscape = current === ScreenOrientation.Orientation.LANDSCAPE_LEFT
       || current === ScreenOrientation.Orientation.LANDSCAPE_RIGHT
       || (current === ScreenOrientation.Orientation.UNKNOWN && fallbackLandscape);
     await ScreenOrientation.lockAsync(isLandscape ? ScreenOrientation.OrientationLock.PORTRAIT : ScreenOrientation.OrientationLock.LANDSCAPE);
-  }).catch(onError);
+  })).catch(onError);
   playerOrientationQueues.set(player, next);
 }
-let videoOrientationQueue = Promise.resolve();
-let pendingVideoOrientationCount = 0;
 function ensureVideoOrientation(isLandscape: boolean, fallbackLandscape: boolean, isActive: () => boolean): Promise<void> {
-  pendingVideoOrientationCount += 1;
-  const operation = videoOrientationQueue.catch(() => {}).then(async () => {
+  return enqueueVideoOrientation(async () => {
     if (!isActive()) return;
     const current = await ScreenOrientation.getOrientationAsync();
     const currentIsLandscape = current === ScreenOrientation.Orientation.LANDSCAPE_LEFT
@@ -109,9 +393,6 @@ function ensureVideoOrientation(isLandscape: boolean, fallbackLandscape: boolean
     if (!isActive() || currentIsLandscape === isLandscape) return;
     await ScreenOrientation.lockAsync(isLandscape ? ScreenOrientation.OrientationLock.LANDSCAPE : ScreenOrientation.OrientationLock.PORTRAIT);
   });
-  const settledOperation = operation.finally(() => { pendingVideoOrientationCount = Math.max(0, pendingVideoOrientationCount - 1); });
-  videoOrientationQueue = settledOperation.catch(() => {});
-  return settledOperation;
 }
 function formatPlayerTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return "00:00";
@@ -122,6 +403,11 @@ function formatPlayerTime(seconds: number): string {
   return hours > 0
     ? `${hours}:${String(minutes).padStart(2, "0")}:${String(remainder).padStart(2, "0")}`
     : `${String(minutes).padStart(2, "0")}:${String(remainder).padStart(2, "0")}`;
+}
+function displayName(fileName: string): string {
+  if (fileName.startsWith(".")) return fileName;
+  const match = fileName.match(/^(.+)\.([A-Za-z0-9]{1,6})$/);
+  return match?.[1] ? match[1] : fileName;
 }
 
 const C = {
@@ -134,6 +420,10 @@ const MODE_OPTIONS: { key: LibraryMode; label: string }[] = [
 ];
 const LAYOUT_OPTIONS: { key: LibraryLayout; label: string }[] = [
   { key: "list", label: "List" }, { key: "grid", label: "Grid" },
+];
+const ZOOM_MODE_OPTIONS: { key: ZoomMode; label: string }[] = [
+  { key: "fit", label: "Fit" }, { key: "stretch", label: "Stretch" },
+  { key: "crop", label: "Crop" }, { key: "native", label: "100%" }, { key: "custom", label: "Custom" },
 ];
 const SORT_OPTIONS: { key: SortKey; label: string; directions: [string, string] }[] = [
   { key: "title", label: "Title", directions: ["A–Z", "Z–A"] },
@@ -312,11 +602,11 @@ function VideoCard({ video, layout, settings, lastPlayed, playedAt, progress, ma
   ].filter(Boolean);
   return layout === "grid" ? <Pressable onPress={onPress} onLongPress={onLongPress} delayLongPress={380} style={[styles.gridVideo, selected && styles.selectedItem]}>
     <View style={styles.gridThumb}>{thumb ? <Image source={{ uri: thumb }} style={styles.thumbImage} /> : <Ionicons name="film-outline" size={34} color="#75849A" />}{settings.displayLengthOnThumbnail && settings.fields.length ? <View style={styles.durationBadge}><Text style={styles.durationText}>{formatDuration(video.duration)}</Text></View> : null}{mark === "new" || (!playedAt && mark !== "finished" && mark !== "lastPlayed") ? <View style={styles.newBadge}><Text style={styles.newBadgeText}>NEW</Text></View> : null}{mark === "finished" ? <View style={styles.finishedBadge}><Text style={styles.newBadgeText}>FINISHED</Text></View> : null}{lastPlayed ? <View style={styles.lastDot} /> : null}{progress && video.duration > 0 && progress < video.duration ? <View style={styles.progressTrack}><View style={[styles.progressValue, { width: `${Math.max(0, Math.min(100, progress / video.duration * 100))}%` }]} /></View> : null}</View>
-    <Text numberOfLines={2} style={[styles.gridTitle, lastPlayed && styles.lastPlayed]}>{video.filename}</Text>
+    <Text numberOfLines={2} style={[styles.gridTitle, lastPlayed && styles.lastPlayed]}>{displayName(video.filename)}</Text>
     <Text numberOfLines={1} style={styles.gridMeta}>{metadata.filter((value) => value !== formatDuration(video.duration)).slice(0, 2).join(" · ") || "Local video"}</Text>
   </Pressable> : <Pressable onPress={onPress} onLongPress={onLongPress} delayLongPress={380} style={[styles.videoRow, selected && styles.selectedItem]}>
     {settings.fields.thumbnail ? <View style={styles.listThumb}>{thumb ? <Image source={{ uri: thumb }} style={styles.thumbImage} /> : <Ionicons name="play" size={19} color={C.blue} />}{settings.displayLengthOnThumbnail && settings.fields.length ? <View style={styles.durationBadge}><Text style={styles.durationText}>{formatDuration(video.duration)}</Text></View> : null}</View> : null}
-    <View style={{ flex: 1, minWidth: 0 }}><Text numberOfLines={1} style={[styles.rowTitle, lastPlayed && styles.lastPlayed]}>{video.filename}</Text><Text numberOfLines={1} style={styles.rowDetail}>{!playedAt ? "NEW   ·   " : ""}{metadata.join("   ·   ") || "On this device"}</Text></View>
+    <View style={{ flex: 1, minWidth: 0 }}><Text numberOfLines={1} style={[styles.rowTitle, lastPlayed && styles.lastPlayed]}>{displayName(video.filename)}</Text><Text numberOfLines={1} style={styles.rowDetail}>{!playedAt ? "NEW   ·   " : ""}{metadata.join("   ·   ") || "On this device"}</Text></View>
     <Ionicons name="play-circle-outline" size={25} color={C.secondary} />
   </Pressable>;
 }
@@ -344,6 +634,7 @@ function PlayerModal({
   const player = useVideoPlayer({ uri: sourceUri, contentType: "progressive" }, (instance) => {
     instance.timeUpdateEventInterval = 1;
     instance.keepScreenOnWhilePlaying = true;
+    instance.preservesPitch = true;
     if (resumeAt > 0 && (!video.duration || resumeAt < video.duration - 2)) setPlayerTime(instance, resumeAt);
     instance.play();
   });
@@ -355,14 +646,18 @@ function PlayerModal({
   const [controls, setControls] = useState(true);
   const controlsRef = useRef(true);
   const [speed, setSpeed] = useState(1);
+  const [quickSpeedIndex, setQuickSpeedIndex] = useState(QUICK_SPEED_START_INDEX);
+  const [quickSpeedPillMode, setQuickSpeedPillMode] = useState<QuickSpeedPillMode>(null);
   const [speedOpen, setSpeedOpen] = useState(false);
   const [abOpen, setAbOpen] = useState(false);
   const [pointA, setPointA] = useState<number | null>(null);
   const [pointB, setPointB] = useState<number | null>(null);
   const [loop, setLoop] = useState(0);
   const [shuffle, setShuffle] = useState(false);
-  const [fit, setFit] = useState<"contain" | "cover" | "fill">("contain");
+  const [fit, setFit] = useState<ZoomMode>("fit");
   const [zoomOpen, setZoomOpen] = useState(false);
+  const [, forceZoomRender] = useReducer((revision: number) => revision + 1, 0);
+  const [zoomLabel, setZoomLabel] = useState({ visible: false, percent: 100 });
   const [longPressTip, setLongPressTip] = useState("");
   const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const longPressReleaseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -371,7 +666,7 @@ function PlayerModal({
   const longPressTipAutoHideElapsedRef = useRef(false);
   const longPressTipReleaseElapsedRef = useRef(false);
   const actionButtonRefs = useRef<Record<string, React.ElementRef<typeof Pressable> | null>>({});
-  const [longPressTipAnchorX, setLongPressTipAnchorX] = useState(0);
+  const [longPressTipPosition, setLongPressTipPosition] = useState<{ left: number; top: number } | null>(null);
   const [longPressTipWidth, setLongPressTipWidth] = useState<number | null>(null);
   const hideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const tapTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -381,11 +676,20 @@ function PlayerModal({
   const seekHintTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [controlsAnim] = useState(() => new Animated.Value(1));
   const safeInsets = useSafeAreaInsets();
+  const playerViewportRef = useRef<React.ElementRef<typeof View> | null>(null);
+  const orientationVideoRef = useRef(video);
+  const initialLandscapeRef = useRef(windowDimensions.width > windowDimensions.height);
+  const manualOrientationVideoIdRef = useRef<string | null>(null);
   const [seeking, setSeeking] = useState(false);
   const [hint, setHint] = useState("");
   const videoView = useRef<VideoView>(null);
   const [viewportWidth, setViewportWidth] = useState(1);
   const [viewportHeight, setViewportHeight] = useState(1);
+  const zoomController = useMemo(() => new PlayerZoomController(
+    (mode) => { setFit(mode); forceZoomRender(); },
+    (visible, percent) => setZoomLabel({ visible, percent }),
+  ), []);
+  const zoomButtonLongPress = useRef(false);
   const playerLeftInset = Math.max(8, safeInsets.left + 8);
   const playerRightInset = Math.max(8, safeInsets.right + 8);
   const topActionDiameter = Math.max(36, Math.min(44, (viewportWidth - playerLeftInset - playerRightInset - 58) / 6));
@@ -399,8 +703,13 @@ function PlayerModal({
   const originalBrightness = useRef(0.5);
   const gestureStart = useRef<{ x: number; y: number; volume: number; brightness: number; seconds: number; mode?: "seek" | "brightness" | "volume" } | null>(null);
   const tapProbe = useRef<{ x: number; controlsBefore: boolean; handled: boolean } | null>(null);
+  const multiTouchGesture = useRef(false);
   const [gestureHint, setGestureHint] = useState("");
   const [playerError, setPlayerError] = useState<string | null>(null);
+  const quickSpeedController = useMemo(() => new QuickSpeedController(player, onTapDiagnostic, setQuickSpeedIndex, setQuickSpeedPillMode), [onTapDiagnostic, player]);
+  useLayoutEffect(() => { quickSpeedController.setLocked(locked); }, [locked, quickSpeedController]);
+  useEffect(() => () => quickSpeedController.stop(), [quickSpeedController, video.id]);
+  useEffect(() => () => zoomController.dispose(), [zoomController]);
 
   const ordered = useMemo(() => playlist.length ? playlist : [video], [playlist, video]);
   useEffect(() => {
@@ -411,14 +720,17 @@ function PlayerModal({
     const playingSubscription = player.addListener("playingChange", (event) => {
       setPlaying(event.isPlaying);
       if (event.isPlaying) onPlaybackStarted(video);
+      else quickSpeedController.stop();
     });
     return () => { statusSubscription.remove(); playingSubscription.remove(); };
-  }, [onPlaybackStarted, player, video]);
+  }, [onPlaybackStarted, player, quickSpeedController, video]);
   useEffect(() => {
     void Brightness.getBrightnessAsync().then((value) => { originalBrightness.current = value; }).catch(() => {});
     return () => { void Brightness.setBrightnessAsync(originalBrightness.current).catch(() => {}); if (unlockTimer.current) clearTimeout(unlockTimer.current); };
   }, [video.id, video.width, video.height]);
   useEffect(() => {
+    const orientationVideo = orientationVideoRef.current;
+    const initialLandscape = initialLandscapeRef.current;
     let active = true;
     let dimensionsResolved = false;
     let nativeReadPending = false;
@@ -426,9 +738,13 @@ function PlayerModal({
     const applyDimensions = (width: number, height: number) => {
       if (!active || dimensionsResolved || width <= 0 || height <= 0) return;
       dimensionsResolved = true;
+      if (manualOrientationVideoIdRef.current === orientationVideo.id) {
+        setOrientationReady(true);
+        return;
+      }
       const targetLandscape = width > height;
-      if (targetLandscape !== (windowDimensions.width > windowDimensions.height)) setOrientationReady(false);
-      void ensureVideoOrientation(targetLandscape, windowDimensions.width > windowDimensions.height, () => active).then(() => {
+      if (targetLandscape !== initialLandscape) setOrientationReady(false);
+      void ensureVideoOrientation(targetLandscape, initialLandscape, () => active && manualOrientationVideoIdRef.current !== orientationVideo.id).then(() => {
         if (active) setOrientationReady(true);
       }).catch(() => {
         if (active) setHint("Could not apply this video's orientation");
@@ -442,13 +758,13 @@ function PlayerModal({
     const sourceSubscription = player.addListener("sourceLoad", (event) => {
       acceptTrackSize(event.availableVideoTracks.find((track) => track.size.width > 0 && track.size.height > 0)?.size);
     });
-    if (video.width > 0 && video.height > 0) {
-      applyDimensions(video.width, video.height);
+    if (orientationVideo.width > 0 && orientationVideo.height > 0) {
+      applyDimensions(orientationVideo.width, orientationVideo.height);
     } else {
-      const path = realVideoPath(video);
+      const path = realVideoPath(orientationVideo);
       if (path?.startsWith("/")) {
         nativeReadPending = true;
-        void getVideoMetadata(path, video.fileSize ?? 0, video.modificationTime ?? 0).then((metadata) => {
+        void getVideoMetadata(path, orientationVideo.fileSize ?? 0, orientationVideo.modificationTime ?? 0).then((metadata) => {
           nativeReadPending = false;
           if (metadata.width > 0 && metadata.height > 0) applyDimensions(metadata.width, metadata.height);
           else if (fallbackTrackSize) applyDimensions(fallbackTrackSize.width, fallbackTrackSize.height);
@@ -462,8 +778,12 @@ function PlayerModal({
         acceptTrackSize(player.availableVideoTracks.find((track) => track.size.width > 0 && track.size.height > 0)?.size);
       }
     }
-    return () => { active = false; sourceSubscription.remove(); };
-  }, [player, video, windowDimensions.height, windowDimensions.width]);
+    return () => {
+      active = false;
+      if (manualOrientationVideoIdRef.current === orientationVideo.id) manualOrientationVideoIdRef.current = null;
+      sourceSubscription.remove();
+    };
+  }, [player]);
   useEffect(() => {
     if (Platform.OS === "android") {
       void NavigationBar.setVisibilityAsync("hidden").catch(() => {});
@@ -515,7 +835,8 @@ function PlayerModal({
     longPressTipReleaseElapsedRef.current = false;
     setLongPressTip("");
     setLongPressTipWidth(null);
-  }, []);
+    setLongPressTipPosition(null);
+  }, [setLongPressTip, setLongPressTipWidth, setLongPressTipPosition]);
   const setControlsVisible = useCallback((visible: boolean) => {
     controlsRef.current = visible;
     setControls(visible);
@@ -570,9 +891,9 @@ function PlayerModal({
   }, [player, video, onProgress, pointA, pointB, loop, shuffle, videoIndex, ordered, onSelect, seeking]);
 
   const togglePlayback = useCallback(() => {
-    if (player.playing) player.pause(); else player.play();
+    if (player.playing) { quickSpeedController.stop(); player.pause(); } else player.play();
     setPlaying(!player.playing);
-  }, [player]);
+  }, [player, quickSpeedController]);
   const seek = useCallback((value: number) => {
     const target = Math.max(0, Math.min(duration || 0, value));
     setPlayerTime(player, target);
@@ -593,13 +914,30 @@ function PlayerModal({
     }
   };
 
-  const beginGesture = (x: number, y: number) => {
+  const beginGesture = (x: number, y: number, touchCount = 1) => {
+    zoomController.updateTouchCount(touchCount);
+    if (touchCount > 1) {
+      const start = gestureStart.current;
+      multiTouchGesture.current = true;
+      gestureStart.current = null;
+      tapProbe.current = null;
+      quickSpeedController.stop();
+      setGestureHint("");
+      if (start?.mode === "seek") { setPlayerTime(player, start.seconds); setSeconds(start.seconds); }
+      else if (start?.mode === "brightness") void Brightness.setBrightnessAsync(start.brightness).catch(() => {});
+      else if (start?.mode === "volume") setPlayerVolume(player, start.volume);
+      return;
+    }
+    if (multiTouchGesture.current) return;
     const current = { x, y, seconds: player.currentTime, brightness: originalBrightness.current, volume: player.volume };
     gestureStart.current = current;
     tapProbe.current = { x, controlsBefore: controlsRef.current, handled: false };
+    quickSpeedController.prepareTouch(controlsRef.current);
     void Brightness.getBrightnessAsync().then((brightness) => { if (gestureStart.current === current) current.brightness = brightness; }).catch(() => {});
   };
-  const updateGesture = (x: number, y: number) => {
+  const updateGesture = (x: number, y: number, touchCount = 1) => {
+    if (multiTouchGesture.current || touchCount > 1) return;
+    if (quickSpeedController.isActive) return;
     const start = gestureStart.current;
     if (!start || !viewportHeight) return;
     const dx = x - start.x, dy = y - start.y;
@@ -620,13 +958,20 @@ function PlayerModal({
       setGestureHint(`Volume  ${Math.round(value * 100)}%`);
     }
   };
-  const finishGesture = () => {
+  const finishGesture = (touchCount = 0) => {
+    zoomController.updateTouchCount(touchCount);
+    if (multiTouchGesture.current || touchCount > 0) {
+      gestureStart.current = null;
+      tapProbe.current = null;
+      if (touchCount === 0) multiTouchGesture.current = false;
+      return;
+    }
     const mode = gestureStart.current?.mode;
     gestureStart.current = null;
     const probe = tapProbe.current;
     if (!mode && probe) {
       setTimeout(() => {
-        if (!probe.handled) {
+        if (!probe.handled && !quickSpeedController.longPressRecognized) {
           const zone = probe.x < viewportWidth / 3 ? "left" : probe.x > viewportWidth * 2 / 3 ? "right" : "middle";
           onTapDiagnostic({ zone, gesture: "unrecognized", controlsBefore: probe.controlsBefore, controlsAfter: controlsRef.current, handlerRan: false, handler: "touch received; tap gesture not recognized" });
         }
@@ -718,17 +1063,21 @@ function PlayerModal({
     }, 300);
     onTapDiagnostic({ zone, gesture: "single", controlsBefore: controlsRead, controlsAfter: controlsRef.current, handlerRan: true, handler: "single-side-toggle" });
   }, [applySeekSequence, locked, onTapDiagnostic, player, seconds, setControlsVisible, setUnlockVisible, togglePlayback]);
-  const onTapEnd = useCallback((event: { x: number }) => {
-    handleTap(event.x, viewportWidth);
-  }, [handleTap, viewportWidth]);
-  const tapGesture = useMemo(() => Gesture.Tap()
-    .maxDuration(280)
-    .maxDistance(14)
-    .runOnJS(true)
-    // RNGH stores this callback and invokes it after recognition on the JS event thread, not during render.
-    // eslint-disable-next-line react-hooks/refs
-    .onEnd(onTapEnd), [onTapEnd]);
-  const toggleFit = (value: "contain" | "cover" | "fill") => { setFit(value); setZoomOpen(false); };
+  useLayoutEffect(() => {
+    quickSpeedController.setTapHandler((x) => handleTap(x, viewportWidth));
+    return () => quickSpeedController.setTapHandler(null);
+  }, [handleTap, quickSpeedController, viewportWidth]);
+  useEffect(() => {
+    const subscription = AppState.addEventListener("change", (state) => {
+      if (state !== "active") quickSpeedController.stop();
+    });
+    return () => subscription.remove();
+  }, [quickSpeedController]);
+  const playerGesture = useMemo(() => createPlayerGesture(quickSpeedController, viewportWidth, zoomController), [quickSpeedController, viewportWidth, zoomController]);
+  const toggleFit = (value: ZoomMode) => { zoomController.setMode(value); setZoomOpen(false); };
+  const openZoomMenu = () => { setAbOpen(false); setSpeedOpen(false); setZoomOpen(true); };
+  const openSpeedPanel = () => { setAbOpen(false); setZoomOpen(false); setSpeedOpen(true); };
+  const toggleAbPanel = () => { setSpeedOpen(false); setZoomOpen(false); setAbOpen((value) => !value); };
   const hideActionTip = (label?: string) => {
     if (label && longPressTipLabelRef.current !== label) return;
     if (longPressTimer.current) clearTimeout(longPressTimer.current);
@@ -741,6 +1090,7 @@ function PlayerModal({
     longPressTipReleaseElapsedRef.current = false;
     setLongPressTip("");
     setLongPressTipWidth(null);
+    setLongPressTipPosition(null);
   };
   const showActionTip = (label: string, key: string) => {
     if (longPressTimer.current) clearTimeout(longPressTimer.current);
@@ -750,10 +1100,12 @@ function PlayerModal({
     longPressTipAutoHideElapsedRef.current = false;
     longPressTipReleaseElapsedRef.current = false;
     setLongPressTip(label);
-    setLongPressTipAnchorX(0);
+    setLongPressTipPosition(null);
     setLongPressTipWidth(null);
-    actionButtonRefs.current[key]?.measureInWindow((x) => {
-      if (longPressTipLabelRef.current === label) setLongPressTipAnchorX(x);
+    playerViewportRef.current?.measureInWindow((viewportX, viewportY) => {
+      actionButtonRefs.current[key]?.measureInWindow((x, y, _width, height) => {
+        if (longPressTipLabelRef.current === label) setLongPressTipPosition({ left: x - viewportX, top: y - viewportY + height + 22 });
+      });
     });
     longPressTimer.current = setTimeout(() => {
       longPressTimer.current = null;
@@ -775,38 +1127,47 @@ function PlayerModal({
       if (longPressTipAutoHideElapsedRef.current) hideActionTip(label);
     }, ACTION_TIP_MIN_AFTER_RELEASE_MS);
   };
-  const renderActionButton = (key: string, label: string, content: React.ReactNode, onPress: () => void, active = false) => {
-    const tipWidth = longPressTipWidth ?? Math.ceil(label.length * 9 + 30);
-    const tipLeft = Math.max(-longPressTipAnchorX, Math.min(0, viewportWidth - longPressTipAnchorX - tipWidth));
-    return (
-      <Pressable ref={(node) => { actionButtonRefs.current[key] = node; }} key={key} accessibilityLabel={label} onLongPress={() => showActionTip(label, key)} onPressOut={() => clearActionTip(label)} onPress={onPress} delayLongPress={400} style={[styles.playerActionButton, { width: topActionDiameter, height: topActionDiameter }]}>
-        <View style={[styles.playerActionCircle, { width: topActionDiameter, height: topActionDiameter, borderRadius: topActionDiameter / 2, backgroundColor: active ? C.blue : "#1c1c1e" }]}>{content}</View>
-        {longPressTip === label ? <View pointerEvents="none" style={[styles.longPressTip, { width: tipWidth, left: tipLeft }]}><Text numberOfLines={1} ellipsizeMode="clip" onTextLayout={(event) => { if (longPressTipLabelRef.current !== label) return; const textWidth = event.nativeEvent.lines[0]?.width; if (typeof textWidth === "number") { const width = Math.ceil(textWidth + 30); setLongPressTipWidth((current) => current === width ? current : width); } }} style={[styles.longPressTipText, { flexShrink: 0 }]}>{label}</Text></View> : null}
-      </Pressable>
-    );
-  };
+  const rotateManually = useCallback(() => {
+    const videoId = video.id;
+    manualOrientationVideoIdRef.current = videoId;
+    flipPlayerOrientation(player, viewportWidth > viewportHeight, () => setHint("Rotation is not supported on this device"), () => manualOrientationVideoIdRef.current === videoId);
+  }, [player, setHint, video.id, viewportHeight, viewportWidth]);
+  const renderActionButton = (key: string, label: string, content: React.ReactNode, onPress: () => void, active = false) => (
+    <Pressable ref={(node) => { actionButtonRefs.current[key] = node; }} key={key} accessibilityLabel={label} onLongPress={() => showActionTip(label, key)} onPressOut={() => clearActionTip(label)} onPress={onPress} delayLongPress={400} style={[styles.playerActionButton, { width: topActionDiameter, height: topActionDiameter }]}>
+      <View style={[styles.playerActionCircle, { width: topActionDiameter, height: topActionDiameter, borderRadius: topActionDiameter / 2, backgroundColor: active ? C.blue : "#1c1c1e" }]}>{content}</View>
+    </Pressable>
+  );
+  const activeTipWidth = longPressTipWidth ?? Math.ceil(longPressTip.length * 9 + 30);
+  const activeTipLeft = longPressTipPosition ? Math.max(0, Math.min(longPressTipPosition.left, viewportWidth - activeTipWidth)) : 0;
+  const quickSpeedVisibleStart = Math.max(0, quickSpeedIndex - 2);
+  const quickSpeedVisibleEnd = Math.min(QUICK_SPEED_STEPS.length, quickSpeedIndex + 3);
+  const quickSpeedText = (value: number) => `${Number.isInteger(value) ? value.toFixed(1) : value}x`;
 
   return <Modal visible animationType="fade" onRequestClose={() => { if (speedOpen) setSpeedOpen(false); else if (zoomOpen) setZoomOpen(false); else if (abOpen) setAbOpen(false); else onClose(); }} statusBarTranslucent supportedOrientations={["portrait", "landscape", "portrait-upside-down", "landscape-left", "landscape-right"]}>
     <GestureHandlerRootView style={{ flex: 1 }}>
     <View style={styles.playerScreen}>
       <StatusBar hidden />
-      <View style={styles.videoViewport} onLayout={(event) => { setViewportWidth(event.nativeEvent.layout.width); setViewportHeight(event.nativeEvent.layout.height); }}>
-        <VideoView ref={videoView} player={player} style={[styles.videoView, { opacity: orientationReady ? 1 : 0 }]} contentFit={fit} nativeControls={false} allowsPictureInPicture />
-        <GestureDetector gesture={tapGesture}><View pointerEvents="box-only" style={StyleSheet.absoluteFill} onTouchStart={(event) => beginGesture(event.nativeEvent.locationX, event.nativeEvent.locationY)} onTouchMove={(event) => updateGesture(event.nativeEvent.locationX, event.nativeEvent.locationY)} onTouchEnd={finishGesture} /></GestureDetector>
+      <View ref={playerViewportRef} style={styles.videoViewport} onLayout={(event) => { const { width, height } = event.nativeEvent.layout; zoomController.setLayout(width, height, video.width, video.height, PixelRatio.get()); setViewportWidth(width); setViewportHeight(height); }}>
+        <VideoView ref={videoView} player={player} style={[styles.videoView, { opacity: orientationReady ? 1 : 0, transform: [{ scale: zoomController.renderScale }, { translateX: zoomController.panX }, { translateY: zoomController.panY }] }]} contentFit={fit === "stretch" ? "fill" : "contain"} nativeControls={false} allowsPictureInPicture />
+        <GestureDetector gesture={playerGesture}><View pointerEvents="box-only" style={StyleSheet.absoluteFill} onTouchStart={(event) => beginGesture(event.nativeEvent.locationX, event.nativeEvent.locationY, event.nativeEvent.touches.length)} onTouchMove={(event) => updateGesture(event.nativeEvent.locationX, event.nativeEvent.locationY, event.nativeEvent.touches.length)} onTouchEnd={(event) => finishGesture(event.nativeEvent.touches.length)} onTouchCancel={(event) => finishGesture(event.nativeEvent.touches.length)} /></GestureDetector>
+        {quickSpeedPillMode ? <View pointerEvents="none" style={{ position: "absolute", top: Math.max(72, safeInsets.top + 56), alignSelf: "center", flexDirection: "row", alignItems: "center", paddingHorizontal: 8, paddingVertical: 6, borderRadius: 20, backgroundColor: "rgba(20,20,20,0.82)", zIndex: 10 }}>{quickSpeedPillMode === "playing" ? <Text style={{ color: "#fff", fontSize: 14, fontWeight: "600", paddingHorizontal: 6 }}>{quickSpeedText(QUICK_SPEED_STEPS[quickSpeedIndex])} Speed Playing</Text> : QUICK_SPEED_STEPS.slice(quickSpeedVisibleStart, quickSpeedVisibleEnd).map((value, offset) => { const index = quickSpeedVisibleStart + offset; const active = index === quickSpeedIndex; return <Text key={value} style={{ color: "#fff", fontSize: 13, fontWeight: active ? "700" : "400", paddingHorizontal: 7, paddingVertical: 4, borderRadius: 14, backgroundColor: active ? C.blue : "transparent" }}>{quickSpeedText(value)}</Text>; })}</View> : null}
+        {zoomLabel.visible ? <View pointerEvents="none" style={{ position: "absolute", top: Math.max(72, safeInsets.top + 56), alignSelf: "center", paddingHorizontal: 14, paddingVertical: 7, borderRadius: 18, backgroundColor: "rgba(20,20,20,0.82)", zIndex: 11 }}><Text style={{ color: "#fff", fontSize: 13, fontWeight: "600" }}>{zoomLabel.percent}%</Text></View> : null}
         {playerError ? <View style={styles.playerError}><Text style={styles.playerErrorTitle}>Unable to play this video</Text><Text style={styles.playerErrorCopy}>Source tried: {sourceUri}</Text><Text style={styles.playerErrorCopy}>Player error: {playerError}</Text></View> : null}
         {(hint || gestureHint) ? <View pointerEvents="none" style={styles.playerHint}><Text style={styles.playerHintText}>{gestureHint || hint}</Text></View> : null}
-        {locked && unlockVisible ? <Pressable onTouchEnd={(event) => event.stopPropagation()} onPress={() => { setLocked(false); setUnlockVisible(false); setControlsVisible(true); }} style={styles.unlockButton}><Text style={styles.unlockText}>Unlock</Text></Pressable> : null}
+        {locked && unlockVisible ? <Pressable onTouchEnd={(event) => event.stopPropagation()} onPress={() => { setLocked(false); setUnlockVisible(false); setControlsVisible(true); }} style={[styles.unlockButton, { top: Math.max(8, safeInsets.top), left: playerLeftInset }]}><Ionicons name="lock-closed" size={28} color="#fff" /></Pressable> : null}
         <Animated.View pointerEvents={controls && !locked ? "box-none" : "none"} style={[styles.playerControls, { opacity: controlsAnim }]}>
           <Animated.View pointerEvents="box-none" style={[styles.playerTop, { paddingTop: Math.max(8, safeInsets.top), paddingLeft: playerLeftInset, paddingRight: playerRightInset, transform: [{ translateY: controlsAnim.interpolate({ inputRange: [0, 1], outputRange: [-260, 0] }) }] }]}>
             <View pointerEvents="box-none" style={styles.playerTitleRow}>
               <IconButton name="arrow-back" label="Back" onPress={onClose} />
-              <Text pointerEvents="none" numberOfLines={1} ellipsizeMode="tail" style={styles.playerTitle}>{video.filename}</Text>
+              <Text pointerEvents="none" numberOfLines={1} ellipsizeMode="tail" style={styles.playerTitle}>{displayName(video.filename)}</Text>
             </View>
             <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.topActions} contentContainerStyle={styles.topActionsContent}>
-              {renderActionButton("ab", "A - B Repeat", <View style={styles.abActionGlyph}><Text style={[styles.abActionText, { fontSize: topActionTextSize, lineHeight: topActionTextSize }]}>A→</Text><Text style={[styles.abActionText, { fontSize: topActionTextSize, lineHeight: topActionTextSize }]}>←B</Text></View>, () => setAbOpen((value) => !value), pointA !== null || pointB !== null)}
-              {renderActionButton("speed", "Speed", <Text style={[styles.speedActionText, { fontSize: topActionTextSize }]}>{Number(speed.toFixed(2))}X</Text>, () => setSpeedOpen(true), speed !== 1)}
+              {renderActionButton("ab", "A - B Repeat", <View style={styles.abActionGlyph}><Text style={[styles.abActionText, { fontSize: topActionTextSize, lineHeight: topActionTextSize }]}>A→</Text><Text style={[styles.abActionText, { fontSize: topActionTextSize, lineHeight: topActionTextSize }]}>←B</Text></View>, toggleAbPanel, pointA !== null || pointB !== null)}
+              {renderActionButton("speed", "Speed", <Text style={[styles.speedActionText, { fontSize: topActionTextSize }]}>{Number(speed.toFixed(2))}X</Text>, openSpeedPanel, speed !== 1)}
               {renderActionButton("screenshot", "Screenshot", <View style={{ width: topActionIconSize, height: topActionIconSize, alignItems: "center", justifyContent: "center" }}><MCI name="scan-helper" size={topActionIconSize} color="#fff" /><View style={{ position: "absolute", width: Math.max(5, topActionIconSize * 0.24), height: Math.max(5, topActionIconSize * 0.24), borderWidth: 1, borderColor: "#fff" }} /></View>, () => setHint("Screenshot requires native capture support"))}
-              {renderActionButton("rotation", "Rotation", <MCI name="square-rounded-outline" size={Math.round(topActionIconSize * 0.72)} color="#fff" style={{ transform: [{ rotate: "30deg" }] }} />, () => flipPlayerOrientation(player, viewportWidth > viewportHeight, () => setHint("Rotation is not supported on this device")))}
+              <Pressable ref={(node) => { actionButtonRefs.current.rotation = node; }} key="rotation" accessibilityLabel="Rotation" onLongPress={() => showActionTip("Rotation", "rotation")} onPressOut={() => clearActionTip("Rotation")} onPress={rotateManually} delayLongPress={400} style={[styles.playerActionButton, { width: topActionDiameter, height: topActionDiameter }]}>
+                <View style={[styles.playerActionCircle, { width: topActionDiameter, height: topActionDiameter, borderRadius: topActionDiameter / 2, backgroundColor: "#1c1c1e" }]}><MCI name="square-rounded-outline" size={Math.round(topActionIconSize * 0.72)} color="#fff" style={{ transform: [{ rotate: "30deg" }] }} /></View>
+              </Pressable>
               {renderActionButton("shuffle", "Shuffle", <Ionicons name="shuffle" size={topActionIconSize} color="#fff" />, () => setShuffle((value) => !value), shuffle)}
               {renderActionButton("loop", loop === 0 ? "Loop off" : loop === 1 ? "Loop list" : "Loop one", <View style={[styles.loopActionGlyph, { width: topActionIconSize + 6, height: topActionIconSize + 6 }]}><MCI name="repeat" size={topActionIconSize} color="#fff" />{loop === 2 ? <Text style={styles.loopOne}>1</Text> : null}</View>, cycleLoop, loop !== 0)}
             </ScrollView>
@@ -815,7 +1176,7 @@ function PlayerModal({
             <View pointerEvents="box-none" style={styles.seekRow}><Text pointerEvents="none" style={styles.seekTime}>{formatPlayerTime(seconds)}</Text><Slider value={duration ? seconds / duration : 0} minimumValue={0} maximumValue={1} minimumTrackTintColor={C.blue} maximumTrackTintColor="#66666A" thumbTintColor={C.blue} onSlidingStart={() => setSeeking(true)} onValueChange={(value) => setSeconds(value * duration)} onSlidingComplete={(value) => { seek(value * duration); setSeeking(false); }} style={{ flex: 1 }} /><Text pointerEvents="none" style={styles.seekTime}>{formatPlayerTime(duration)}</Text></View>
             <View pointerEvents="box-none" style={styles.transportRow}>
               <View pointerEvents="box-none" style={[styles.transportLeft, { width: transportButtonSize * 2 + 10 }]}>
-                <Pressable onPress={() => { setLocked(true); setControlsVisible(false); setUnlockVisible(false); }} style={[styles.transportButton, { width: transportButtonSize, height: 44 }]}><Ionicons name="lock-closed-outline" size={transportIconSize} color="#fff" /></Pressable>
+                <Pressable onPress={() => { quickSpeedController.stop(); setLocked(true); setControlsVisible(false); setUnlockVisible(false); }} style={[styles.transportButton, { width: transportButtonSize, height: 44 }]}><Ionicons name="lock-closed-outline" size={transportIconSize} color="#fff" /></Pressable>
               </View>
               <View pointerEvents="box-none" style={styles.transportCenter}>
                 <Pressable onPress={() => moveTo(-1)} style={[styles.transportButton, { width: transportButtonSize, height: 44 }]}><Ionicons name="play-skip-back" size={transportIconSize} color="#fff" /></Pressable>
@@ -823,15 +1184,16 @@ function PlayerModal({
                 <Pressable onPress={() => moveTo(1)} style={[styles.transportButton, { width: transportButtonSize, height: 44 }]}><Ionicons name="play-skip-forward" size={transportIconSize} color="#fff" /></Pressable>
               </View>
               <View pointerEvents="box-none" style={[styles.transportRight, { width: transportButtonSize * 2 + 10 }]}>
-                <Pressable onPress={() => setZoomOpen(true)} style={[styles.transportButton, { width: transportButtonSize, height: 44 }]}><View style={[styles.zoomGlyphFrame, { width: Math.min(30, transportButtonSize), height: 22 }]}><MCI name="arrow-left-right" size={Math.min(22, transportIconSize)} color="#fff" /></View></Pressable>
+                <Pressable accessibilityLabel="Zoom mode" onPressIn={() => { zoomButtonLongPress.current = false; }} onLongPress={() => { zoomButtonLongPress.current = true; openZoomMenu(); }} delayLongPress={400} onPress={() => { if (zoomButtonLongPress.current) { zoomButtonLongPress.current = false; return; } setAbOpen(false); setSpeedOpen(false); setZoomOpen(false); zoomController.cycleMode(); }} style={[styles.transportButton, { width: transportButtonSize, height: 44 }]}><View style={[styles.zoomGlyphFrame, { width: Math.min(30, transportButtonSize), height: 22 }]}><MCI name="arrow-left-right" size={Math.min(22, transportIconSize)} color="#fff" /></View></Pressable>
                 <Pressable onPress={() => { void videoView.current?.startPictureInPicture().catch(() => setHint("Picture-in-picture is not available")); }} style={[styles.transportButton, { width: transportButtonSize, height: 44 }]}><View style={{ width: transportIconSize, height: transportIconSize, alignItems: "center", justifyContent: "center" }}><MCI name="picture-in-picture-bottom-right" size={transportIconSize} color="#fff" /><MCI name="arrow-top-left" size={Math.max(6, Math.round(transportIconSize * 0.42))} color="#fff" style={{ position: "absolute", left: transportIconSize * 0.16, top: transportIconSize * 0.16 }} /></View></Pressable>
               </View>
             </View>
           </Animated.View>
         </Animated.View>
+        {longPressTip && longPressTipPosition ? <View pointerEvents="none" style={[styles.longPressTip, { width: activeTipWidth, left: activeTipLeft, top: longPressTipPosition.top }]}><Text numberOfLines={1} ellipsizeMode="clip" onTextLayout={(event) => { if (longPressTipLabelRef.current !== longPressTip) return; const textWidth = event.nativeEvent.lines[0]?.width; if (typeof textWidth === "number") { const width = Math.ceil(textWidth + 30); setLongPressTipWidth((current) => current === width ? current : width); } }} style={[styles.longPressTipText, { flexShrink: 0 }]}>{longPressTip}</Text></View> : null}
         {abOpen ? <View style={styles.abPanel}><View style={styles.abHeader}><Text style={styles.abTitle}>A - B Repeat</Text><Pressable accessibilityLabel="Close A-B Repeat" onPress={() => setAbOpen(false)}><Ionicons name="close" size={22} color="#fff" /></Pressable></View><View style={styles.abButtons}><Pressable onPress={() => stamp("A")} style={styles.abButton}><Text style={styles.abText}>{pointA === null ? "A" : `A  ${formatDuration(pointA)}`}</Text></Pressable><Text style={{ color: C.tertiary }}>↔</Text><Pressable onPress={() => stamp("B")} style={styles.abButton}><Text style={styles.abText}>{pointB === null ? "B" : `B  ${formatDuration(pointB)}`}</Text></Pressable></View></View> : null}
-        {zoomOpen ? <View style={styles.zoomPanel}><View style={styles.abHeader}><Text style={styles.abTitle}>Zoom</Text><Pressable accessibilityLabel="Close zoom menu" onPress={() => setZoomOpen(false)}><Ionicons name="close" size={22} color="#fff" /></Pressable></View><View style={styles.zoomChoices}>{(["contain", "cover", "fill"] as const).map((value) => <Pressable key={value} onPress={() => toggleFit(value)} style={[styles.zoomChoice, fit === value && styles.speedChipOn]}><Text style={styles.abText}>{value === "contain" ? "Fit" : value === "cover" ? "Crop" : "Stretch"}</Text></Pressable>)}</View></View> : null}
-        {speedOpen ? <View style={styles.speedLayer}><Pressable style={StyleSheet.absoluteFill} onPress={() => setSpeedOpen(false)} /><View style={styles.speedPanel}><Text style={styles.speedTitle}>Playback speed</Text><Text style={styles.speedValue}>{speed.toFixed(2)}×</Text><Slider minimumValue={0.25} maximumValue={4} step={0.05} value={speed} minimumTrackTintColor={C.blue} maximumTrackTintColor="#555" thumbTintColor="#fff" onValueChange={(value) => { setSpeed(value); setPlayerRate(player, value); }} /><View style={styles.speedChips}>{[0.25, 0.5, 1, 1.5, 2, 2.5, 3, 4].map((value) => <Pressable key={value} onPress={() => { setSpeed(value); setPlayerRate(player, value); }} style={[styles.speedChip, speed === value && styles.speedChipOn]}><Text style={styles.speedChipText}>{value}×</Text></Pressable>)}</View><Pressable onPress={() => { setSpeed(1); setPlayerRate(player, 1); }}><Text style={styles.resetSpeed}>Reset</Text></Pressable></View></View> : null}
+        {zoomOpen ? <View style={[StyleSheet.absoluteFill, { zIndex: 21 }]}><Pressable style={StyleSheet.absoluteFill} onPress={() => setZoomOpen(false)} /><View style={styles.zoomPanel}><View style={styles.abHeader}><Text style={styles.abTitle}>Zoom</Text><Pressable accessibilityLabel="Close zoom menu" onPress={() => setZoomOpen(false)}><Ionicons name="close" size={22} color="#fff" /></Pressable></View><View style={[styles.zoomChoices, { flexWrap: "wrap" }]}>{ZOOM_MODE_OPTIONS.map(({ key, label }) => <Pressable key={key} onPress={() => toggleFit(key)} style={[styles.zoomChoice, { flexBasis: "30%" }, fit === key && styles.speedChipOn]}><Text style={styles.abText}>{label}</Text></Pressable>)}</View></View></View> : null}
+        {speedOpen ? <View style={styles.speedLayer}><Pressable style={StyleSheet.absoluteFill} onPress={() => setSpeedOpen(false)} /><View style={styles.speedPanel}><Text style={styles.speedTitle}>Playback speed</Text><Text style={styles.speedValue}>{speed.toFixed(2)}×</Text><Slider minimumValue={0.25} maximumValue={4} step={0.05} value={speed} minimumTrackTintColor={C.blue} maximumTrackTintColor="#555" thumbTintColor="#fff" onValueChange={setSpeed} onSlidingComplete={(value) => { setSpeed(value); setPlayerRate(player, value); }} /><View style={styles.speedChips}>{[0.25, 0.5, 1, 1.5, 2, 2.5, 3, 4].map((value) => <Pressable key={value} onPress={() => { setSpeed(value); setPlayerRate(player, value); }} style={[styles.speedChip, speed === value && styles.speedChipOn]}><Text style={styles.speedChipText}>{value}×</Text></Pressable>)}</View><Pressable onPress={() => { setSpeed(1); setPlayerRate(player, 1); }}><Text style={styles.resetSpeed}>Reset</Text></Pressable></View></View> : null}
       </View>
     </View>
     </GestureHandlerRootView>
@@ -1422,6 +1784,12 @@ export default function HomeScreen() {
       saveSettings(settings); setDraft(settings); setShowSettings(false); setNotice("Settings imported on this device");
     } catch (error) { Alert.alert("Import failed", error instanceof Error ? error.message : "Choose a valid My Video Player settings JSON file."); }
   };
+  const showFileSortDiagnostics = !folderMode && (currentFolder !== null || !folderView);
+  const sortDiagnosticDisplayText = sortDiagnostics.items.map(({ label, value }) => {
+    const displayLabel = showFileSortDiagnostics ? displayName(label) : label;
+    const displayValue = showFileSortDiagnostics && value === label ? displayName(value) : value;
+    return `${displayLabel}: ${displayValue}`;
+  }).join(" | ") || "(no items)";
   return <SafeAreaView style={styles.screen} edges={["top", "left", "right"]}>
     <StatusBar style="light" />
     <View style={styles.header}>
@@ -1490,7 +1858,7 @@ export default function HomeScreen() {
         <View style={styles.settingsSectionHeader}><SectionTitle>Granted folders</SectionTitle><Pressable style={styles.outlineButton} onPress={() => void scanFolder()} disabled={busy}><Text style={styles.outlineText}>Add folder</Text></Pressable></View>
         {grantedFolders.length ? grantedFolders.map((grant) => <View key={grant.uri} style={styles.transferCard}><View style={{ flex: 1 }}><Text style={styles.rowTitle}>{grant.name}</Text><Text style={styles.rowDetail} numberOfLines={2}>{grant.uri}</Text><Text style={styles.rowDetail}>{grant.videos.length} saved video results</Text></View><Pressable accessibilityRole="button" accessibilityLabel={`Remove ${grant.name}`} style={styles.outlineButton} onPress={() => { const remaining = grantedFoldersRef.current.filter((item) => item.uri !== grant.uri); const removed = new Set(grant.videos.map((video) => video.id)); const nextVideos = videosRef.current.filter((video) => !removed.has(video.id)); const nextFolders = foldersRef.current.map((folder) => ({ ...folder, videos: folder.videos.filter((video) => !removed.has(video.id)) })).filter((folder) => folder.videos.length > 0); commitLibrary(nextVideos, nextFolders, remaining); }}><Text style={styles.outlineText}>Remove</Text></Pressable></View>) : <Text style={styles.rowDetail}>No saved folders.</Text>}
         <SectionTitle>Player tap diagnostics</SectionTitle><Text style={styles.rowDetail}>Zone: {lastPlayerTap.zone} · gesture: {lastPlayerTap.gesture} · controls: {lastPlayerTap.controlsBefore ? "visible" : "hidden"} → {lastPlayerTap.controlsAfter ? "visible" : "hidden"} · handler {lastPlayerTap.handlerRan ? "ran" : "did not run"} ({lastPlayerTap.handler})</Text>
-        <SectionTitle>View and sort diagnostics</SectionTitle><Text style={styles.rowDetail}>Mode: {data.settings.mode} · Sort: {data.settings.sort} · Direction: {data.settings.ascending ? "ascending" : "descending"}</Text><Text style={styles.rowDetail}>First sort values: {sortDiagnostics.text}</Text>
+        <SectionTitle>View and sort diagnostics</SectionTitle><Text style={styles.rowDetail}>Mode: {data.settings.mode} · Sort: {data.settings.sort} · Direction: {data.settings.ascending ? "ascending" : "descending"}</Text><Text style={styles.rowDetail}>First sort values: {sortDiagnosticDisplayText}</Text>
         <SectionTitle>Last folder scan diagnostics</SectionTitle>
         <View style={styles.transferCard}><View style={{ flex: 1 }}><Text style={styles.rowTitle}>Last folder tapped</Text><Text style={styles.rowDetail}>Key: {lastFolderTap.key || "(none)"} · videos found: {lastFolderTap.videoCount}</Text><Text style={styles.rowDetail}>Opened-folder rows: {lastFolderTap.rowCount} · type: {lastFolderTap.rowType}</Text>{lastFolderTap.rowCount === 0 ? <Text style={styles.rowDetail}>Empty reason: {lastFolderTap.emptyReason}</Text> : null}</View></View>
         {lastFolderScanDebug.length ? <><View style={styles.transferCard}><View style={{ flex: 1 }}><Text style={styles.rowTitle}>Picker: {lastFolderScanDebug[0].pickerResult}</Text><Text style={styles.rowDetail}>Root URI: {lastFolderScanDebug[0].rootUri ?? "(none)"}</Text><Text style={styles.rowDetail}>Stage reached: {lastFolderScanDebug[0].stage}</Text><Text style={styles.rowDetail}>First error: {lastFolderScanDebug[0].firstError ?? "none"}</Text></View></View>{lastFolderScanDebug.slice(1).map((item, index) => <View key={`${item.folder}-${index}`} style={styles.transferCard}><View style={{ flex: 1 }}><Text style={styles.rowTitle}>{item.folder}</Text><Text style={styles.rowDetail}>Entries {item.entriesSeen} · folders entered {item.foldersEntered} · matched {item.filesMatched}</Text><Text style={styles.rowDetail}>Dropped: {Object.entries(item.dropped).map(([reason, count]) => `${reason} (${count})`).join("; ") || "none"}</Text></View></View>)}</> : <Text style={styles.rowDetail}>No folder scan diagnostics yet. Run Add folder to record the latest scan.</Text>}
@@ -1540,7 +1908,7 @@ const styles = StyleSheet.create({
   advancedBox: { backgroundColor: C.surface, borderRadius: 13, paddingHorizontal: 12, borderWidth: 1, borderColor: C.line }, toggleRow: { minHeight: 57, flexDirection: "row", alignItems: "center", justifyContent: "space-between", borderBottomWidth: StyleSheet.hairlineWidth, borderColor: C.line, paddingVertical: 9 }, switch: { width: 37, height: 21, borderRadius: 12, backgroundColor: "#333840", padding: 3, justifyContent: "center" }, switchOn: { backgroundColor: C.blue }, knob: { width: 15, height: 15, borderRadius: 8, backgroundColor: "#fff" }, knobOn: { alignSelf: "flex-end" }, capabilityNote: { color: C.tertiary, fontSize: 10, lineHeight: 15, paddingVertical: 9 },
   modalActions: { paddingHorizontal: 18, paddingVertical: 12, paddingBottom: 14, borderTopWidth: StyleSheet.hairlineWidth, borderColor: C.line, flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 10 }, cancelButton: { minHeight: 46, paddingHorizontal: 18, justifyContent: "center" }, cancelText: { color: C.secondary, fontSize: 13, fontWeight: "600" },
   playerHeader: { minHeight: 58, flexDirection: "row", alignItems: "center", paddingHorizontal: 10, gap: 8 }, playerInfo: { paddingHorizontal: 20, paddingTop: 22, gap: 7 }, playerMeta: { color: C.secondary, fontSize: 12 }, offlineNote: { color: C.secondary, fontSize: 11, marginTop: 12 }, playerActions: { flexDirection: "row", justifyContent: "center", gap: 32, marginTop: 26 }, skipButton: { width: 78, height: 62, alignItems: "center", justifyContent: "center", gap: 3 }, skipLabel: { color: C.secondary, fontSize: 9 },
-  playerScreen: { flex: 1, backgroundColor: "#000", justifyContent: "center" }, sectionLabel: { height: 20, paddingHorizontal: 18, justifyContent: "center" }, sectionLabelText: { color: C.blue, fontSize: 10, fontWeight: "700", textTransform: "uppercase" }, pathBar: { position: "absolute", bottom: 68, left: 0, right: 0, height: 26, paddingHorizontal: 16, backgroundColor: C.background, flexDirection: "row", alignItems: "center", gap: 7, borderTopWidth: StyleSheet.hairlineWidth, borderColor: C.line }, pathText: { color: C.secondary, flex: 1, fontSize: 10 }, unlockButton: { position: "absolute", top: "48%", alignSelf: "center", zIndex: 5, backgroundColor: "rgba(0,0,0,0.8)", paddingHorizontal: 17, paddingVertical: 11, borderRadius: 20 }, unlockText: { color: "#fff", fontWeight: "700" }, videoViewport: { width: "100%", height: "100%", backgroundColor: "#000", alignItems: "center", justifyContent: "center" }, videoView: { width: "100%", height: "100%" }, playerControls: { ...StyleSheet.absoluteFill, justifyContent: "space-between" }, playerError: { position: "absolute", left: 18, right: 18, top: "36%", padding: 15, borderRadius: 13, backgroundColor: "rgba(35, 18, 20, 0.96)", borderWidth: 1, borderColor: C.red }, playerErrorTitle: { color: "#fff", fontSize: 15, fontWeight: "700", marginBottom: 7 }, playerErrorCopy: { color: "#f3dfe1", fontSize: 11, lineHeight: 16, marginTop: 3 }, playerTop: { width: "100%", paddingHorizontal: 8, paddingBottom: 8, gap: 12, backgroundColor: "rgba(0,0,0,0.38)" }, playerTitleRow: { width: "100%", minHeight: 44, flexDirection: "row", alignItems: "center", gap: 8 }, topActions: { width: "100%", minHeight: 44, flexGrow: 0 }, topActionsContent: { flexDirection: "row", alignItems: "center", gap: 10, paddingRight: 8 }, playerActionButton: { width: 44, height: 44, alignItems: "center", justifyContent: "center", position: "relative", overflow: "visible" }, playerActionCircle: { width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: "#1c1c1e" }, playerActionInactive: { opacity: 0.42 }, abActionGlyph: { alignItems: "center", justifyContent: "center" }, abActionText: { color: "#fff", fontSize: 17, lineHeight: 17, fontWeight: "700" }, speedActionText: { color: "#fff", fontSize: 22, fontWeight: "700" }, longPressTip: { position: "absolute", left: 0, top: 66, zIndex: 50, paddingHorizontal: 15, paddingVertical: 10, borderRadius: 8, backgroundColor: "#eef3e8", elevation: 8 }, longPressTipText: { color: "#202124", fontSize: 14, fontWeight: "500" }, playerTitle: { flex: 1, minWidth: 0, color: "#fff", fontSize: 14, fontWeight: "600" }, quickActions: { alignItems: "center", gap: 18, paddingHorizontal: 18, paddingVertical: 10 }, quickAction: { alignItems: "center", width: 66, gap: 5 }, actionCircle: { width: 42, height: 42, borderRadius: 21, backgroundColor: "rgba(40,40,44,0.92)", alignItems: "center", justifyContent: "center" }, actionActive: { backgroundColor: C.blue }, actionGlyph: { color: "#fff", fontSize: 12, fontWeight: "700" }, actionLabel: { color: "#fff", fontSize: 9 }, playerBottom: { width: "100%", paddingHorizontal: 12, paddingBottom: 18, gap: 12 }, seekRow: { width: "100%", flexDirection: "row", alignItems: "center", gap: 18 }, seekTime: { color: "#fff", fontSize: 16, minWidth: 54, textAlign: "center", fontVariant: ["tabular-nums"] }, transportRow: { width: "100%", flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 8 }, transportLeft: { justifyContent: "center", alignItems: "flex-start" }, transportCenter: { flex: 1, flexDirection: "row", alignItems: "center", gap: 4, justifyContent: "center" }, transportRight: { flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 10 }, transportButton: { width: 32, height: 44, alignItems: "center", justifyContent: "center" }, zoomGlyphFrame: { width: 30, height: 24, borderRadius: 4, borderWidth: 2, borderColor: "#fff", alignItems: "center", justifyContent: "center" }, thumbImage: { ...StyleSheet.absoluteFill, width: "100%", height: "100%", resizeMode: "cover" }, progressTrack: { position: "absolute", bottom: 0, left: 0, right: 0, height: 3, backgroundColor: "rgba(255,255,255,0.35)" }, progressValue: { height: "100%", backgroundColor: C.blue }, selectedItem: { backgroundColor: "#131f31" }, finishedBadge: { position: "absolute", top: 6, left: 6, backgroundColor: C.blue, borderRadius: 5, paddingHorizontal: 5, paddingVertical: 3 }, newBadge: { position: "absolute", top: 6, left: 6, backgroundColor: C.red, borderRadius: 5, paddingHorizontal: 5, paddingVertical: 3 }, newBadgeText: { color: "#fff", fontSize: 8, fontWeight: "800" }, playButton: { width: 54, height: 54, borderRadius: 28, backgroundColor: C.blue, alignItems: "center", justifyContent: "center" }, loopOne: { position: "absolute", color: "#fff", fontSize: 10, fontWeight: "700", right: 0, top: 0 }, loopActionGlyph: { width: 34, height: 34, position: "relative", alignItems: "center", justifyContent: "center" }, playerHint: { position: "absolute", alignSelf: "center", top: "48%", backgroundColor: "rgba(0,0,0,0.75)", paddingHorizontal: 14, paddingVertical: 8, borderRadius: 18 }, playerHintText: { color: "#fff", fontSize: 12 }, abPanel: { position: "absolute", zIndex: 20, right: 16, bottom: 115, width: 245, padding: 13, borderRadius: 14, backgroundColor: "rgba(25,25,27,0.97)" }, zoomPanel: { position: "absolute", zIndex: 21, right: 16, bottom: 115, width: 245, padding: 13, borderRadius: 14, backgroundColor: "rgba(25,25,27,0.97)" }, zoomChoices: { flexDirection: "row", justifyContent: "space-between", gap: 6, marginTop: 12 }, zoomChoice: { flex: 1, paddingVertical: 9, alignItems: "center", borderRadius: 8, backgroundColor: C.raised }, abHeader: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" }, abTitle: { color: "#fff", fontWeight: "700" }, abButtons: { flexDirection: "row", alignItems: "center", justifyContent: "space-around", marginTop: 12 }, abButton: { paddingVertical: 9, paddingHorizontal: 14, borderRadius: 9, backgroundColor: C.raised }, abText: { color: "#fff", fontSize: 12, fontWeight: "600" }, speedLayer: { ...StyleSheet.absoluteFill, zIndex: 30, justifyContent: "center", alignItems: "center", backgroundColor: "rgba(0,0,0,0.48)", paddingHorizontal: 28 }, speedPanel: { padding: 19, borderRadius: 18, backgroundColor: "#202024", gap: 12 }, speedTitle: { color: "#fff", fontSize: 16, fontWeight: "700" }, speedValue: { color: C.blue, fontSize: 22, fontWeight: "700", textAlign: "center" }, speedChips: { flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: 7 }, speedChip: { paddingHorizontal: 10, paddingVertical: 7, borderRadius: 8, backgroundColor: C.chip }, speedChipOn: { backgroundColor: C.blue }, speedChipText: { color: "#fff", fontSize: 11 }, resetSpeed: { color: C.blue, textAlign: "center", fontWeight: "600", paddingVertical: 4 },
+  playerScreen: { flex: 1, backgroundColor: "#000", justifyContent: "center" }, sectionLabel: { height: 20, paddingHorizontal: 18, justifyContent: "center" }, sectionLabelText: { color: C.blue, fontSize: 10, fontWeight: "700", textTransform: "uppercase" }, pathBar: { position: "absolute", bottom: 68, left: 0, right: 0, height: 26, paddingHorizontal: 16, backgroundColor: C.background, flexDirection: "row", alignItems: "center", gap: 7, borderTopWidth: StyleSheet.hairlineWidth, borderColor: C.line }, pathText: { color: C.secondary, flex: 1, fontSize: 10 }, unlockButton: { position: "absolute", width: 44, height: 44, zIndex: 5, alignItems: "center", justifyContent: "center" }, videoViewport: { width: "100%", height: "100%", backgroundColor: "#000", alignItems: "center", justifyContent: "center" }, videoView: { width: "100%", height: "100%" }, playerControls: { ...StyleSheet.absoluteFill, justifyContent: "space-between" }, playerError: { position: "absolute", left: 18, right: 18, top: "36%", padding: 15, borderRadius: 13, backgroundColor: "rgba(35, 18, 20, 0.96)", borderWidth: 1, borderColor: C.red }, playerErrorTitle: { color: "#fff", fontSize: 15, fontWeight: "700", marginBottom: 7 }, playerErrorCopy: { color: "#f3dfe1", fontSize: 11, lineHeight: 16, marginTop: 3 }, playerTop: { width: "100%", paddingHorizontal: 8, paddingBottom: 8, gap: 12 }, playerTitleRow: { width: "100%", minHeight: 44, flexDirection: "row", alignItems: "center", gap: 8 }, topActions: { width: "100%", minHeight: 44, flexGrow: 0 }, topActionsContent: { flexDirection: "row", alignItems: "center", gap: 10, paddingRight: 8 }, playerActionButton: { width: 44, height: 44, alignItems: "center", justifyContent: "center", position: "relative", overflow: "visible" }, playerActionCircle: { width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: "#1c1c1e" }, playerActionInactive: { opacity: 0.42 }, abActionGlyph: { alignItems: "center", justifyContent: "center" }, abActionText: { color: "#fff", fontSize: 17, lineHeight: 17, fontWeight: "700" }, speedActionText: { color: "#fff", fontSize: 22, fontWeight: "700" }, longPressTip: { position: "absolute", left: 0, top: 66, zIndex: 50, paddingHorizontal: 15, paddingVertical: 10, borderRadius: 8, backgroundColor: "#eef3e8", elevation: 8 }, longPressTipText: { color: "#202124", fontSize: 14, fontWeight: "500" }, playerTitle: { flex: 1, minWidth: 0, color: "#fff", fontSize: 14, fontWeight: "600" }, quickActions: { alignItems: "center", gap: 18, paddingHorizontal: 18, paddingVertical: 10 }, quickAction: { alignItems: "center", width: 66, gap: 5 }, actionCircle: { width: 42, height: 42, borderRadius: 21, backgroundColor: "rgba(40,40,44,0.92)", alignItems: "center", justifyContent: "center" }, actionActive: { backgroundColor: C.blue }, actionGlyph: { color: "#fff", fontSize: 12, fontWeight: "700" }, actionLabel: { color: "#fff", fontSize: 9 }, playerBottom: { width: "100%", paddingHorizontal: 12, paddingBottom: 18, gap: 12 }, seekRow: { width: "100%", flexDirection: "row", alignItems: "center", gap: 18 }, seekTime: { color: "#fff", fontSize: 16, minWidth: 54, textAlign: "center", fontVariant: ["tabular-nums"] }, transportRow: { width: "100%", flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 8 }, transportLeft: { justifyContent: "center", alignItems: "flex-start" }, transportCenter: { flex: 1, flexDirection: "row", alignItems: "center", gap: 4, justifyContent: "center" }, transportRight: { flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 10 }, transportButton: { width: 32, height: 44, alignItems: "center", justifyContent: "center" }, zoomGlyphFrame: { width: 30, height: 24, borderRadius: 4, borderWidth: 2, borderColor: "#fff", alignItems: "center", justifyContent: "center" }, thumbImage: { ...StyleSheet.absoluteFill, width: "100%", height: "100%", resizeMode: "cover" }, progressTrack: { position: "absolute", bottom: 0, left: 0, right: 0, height: 3, backgroundColor: "rgba(255,255,255,0.35)" }, progressValue: { height: "100%", backgroundColor: C.blue }, selectedItem: { backgroundColor: "#131f31" }, finishedBadge: { position: "absolute", top: 6, left: 6, backgroundColor: C.blue, borderRadius: 5, paddingHorizontal: 5, paddingVertical: 3 }, newBadge: { position: "absolute", top: 6, left: 6, backgroundColor: C.red, borderRadius: 5, paddingHorizontal: 5, paddingVertical: 3 }, newBadgeText: { color: "#fff", fontSize: 8, fontWeight: "800" }, playButton: { width: 54, height: 54, borderRadius: 28, backgroundColor: C.blue, alignItems: "center", justifyContent: "center" }, loopOne: { position: "absolute", color: "#fff", fontSize: 10, fontWeight: "700", right: 0, top: 0 }, loopActionGlyph: { width: 34, height: 34, position: "relative", alignItems: "center", justifyContent: "center" }, playerHint: { position: "absolute", alignSelf: "center", top: "48%", backgroundColor: "rgba(0,0,0,0.75)", paddingHorizontal: 14, paddingVertical: 8, borderRadius: 18 }, playerHintText: { color: "#fff", fontSize: 12 }, abPanel: { position: "absolute", zIndex: 20, right: 16, bottom: 115, width: 245, padding: 13, borderRadius: 14, backgroundColor: "rgba(25,25,27,0.97)" }, zoomPanel: { position: "absolute", zIndex: 21, right: 16, bottom: 115, width: 245, padding: 13, borderRadius: 14, backgroundColor: "rgba(25,25,27,0.97)" }, zoomChoices: { flexDirection: "row", justifyContent: "space-between", gap: 6, marginTop: 12 }, zoomChoice: { flex: 1, paddingVertical: 9, alignItems: "center", borderRadius: 8, backgroundColor: C.raised }, abHeader: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" }, abTitle: { color: "#fff", fontWeight: "700" }, abButtons: { flexDirection: "row", alignItems: "center", justifyContent: "space-around", marginTop: 12 }, abButton: { paddingVertical: 9, paddingHorizontal: 14, borderRadius: 9, backgroundColor: C.raised }, abText: { color: "#fff", fontSize: 12, fontWeight: "600" }, speedLayer: { ...StyleSheet.absoluteFill, zIndex: 30, justifyContent: "center", alignItems: "center", backgroundColor: "rgba(0,0,0,0.48)", paddingHorizontal: 28 }, speedPanel: { padding: 19, borderRadius: 18, backgroundColor: "#202024", gap: 12 }, speedTitle: { color: "#fff", fontSize: 16, fontWeight: "700" }, speedValue: { color: C.blue, fontSize: 22, fontWeight: "700", textAlign: "center" }, speedChips: { flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: 7 }, speedChip: { paddingHorizontal: 10, paddingVertical: 7, borderRadius: 8, backgroundColor: C.chip }, speedChipOn: { backgroundColor: C.blue }, speedChipText: { color: "#fff", fontSize: 11 }, resetSpeed: { color: C.blue, textAlign: "center", fontWeight: "600", paddingVertical: 4 },
   extensionInputRow: { flexDirection: "row", gap: 8, marginTop: 5, marginBottom: 8 }, textInput: { minHeight: 46, flex: 1, borderRadius: 11, backgroundColor: C.surface, borderWidth: 1, borderColor: C.line, color: C.text, paddingHorizontal: 12, fontSize: 13 }, addButton: { paddingHorizontal: 14, borderRadius: 11, backgroundColor: C.blue, flexDirection: "row", alignItems: "center", gap: 4 }, addButtonText: { color: "#fff", fontWeight: "700", fontSize: 12 }, extensionChips: { flexDirection: "row", flexWrap: "wrap", gap: 7, marginBottom: 18 }, extensionChip: { flexDirection: "row", alignItems: "center", gap: 5, paddingVertical: 7, paddingHorizontal: 9, borderRadius: 10, backgroundColor: C.surface, borderWidth: 1, borderColor: C.line }, extensionText: { color: C.text, fontSize: 11, fontWeight: "600" }, settingsSectionHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 3 },
   viewBackdrop: { flex: 1, backgroundColor: "rgba(0,0,0,0.68)", justifyContent: "center", alignItems: "center", padding: 18 },
   viewCard: { width: "100%", maxWidth: 560, maxHeight: "92%", backgroundColor: "#2A2A2C", borderRadius: 22, overflow: "hidden" },
