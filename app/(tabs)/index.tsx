@@ -27,6 +27,7 @@ import {
   TextInput,
   Image,
   View,
+  useWindowDimensions,
 } from "react-native";
 import Slider from "@react-native-community/slider";
 import * as Brightness from "expo-brightness";
@@ -65,6 +66,9 @@ import { loadCachedLibrary, saveCachedLibrary, type GrantedFolder } from "@/lib/
 import { scanAllFilesStorage } from "@/lib/all-files-scan";
 import { getAllFilesStorageRoots, isAllFilesAccessGranted, openAllFilesAccessSettings } from "@/modules/all-files-access";
 
+const ACTION_TIP_AUTO_HIDE_MS = 1000;
+const ACTION_TIP_MIN_AFTER_RELEASE_MS = 500;
+
 type PlayerTapDiagnostic = {
   zone: "left" | "middle" | "right" | "none";
   gesture: "single" | "double" | "unrecognized";
@@ -74,9 +78,41 @@ type PlayerTapDiagnostic = {
   handler: string;
 };
 
+type SideTap = { side: "left" | "right"; controlsBefore: boolean; startPosition: number };
+type SideSeekSequence = { side: "left" | "right"; controlsBefore: boolean; basePosition: number; targetPosition: number; seeks: number };
+
 function setPlayerTime(player: ReturnType<typeof useVideoPlayer>, value: number) { player.currentTime = value; }
 function setPlayerRate(player: ReturnType<typeof useVideoPlayer>, value: number) { player.playbackRate = value; }
 function setPlayerVolume(player: ReturnType<typeof useVideoPlayer>, value: number) { player.volume = value; }
+const playerOrientationQueues = new WeakMap<object, Promise<void>>();
+function flipPlayerOrientation(player: object, fallbackLandscape: boolean, onError: () => void) {
+  const previous = playerOrientationQueues.get(player) ?? Promise.resolve();
+  const next = previous.catch(() => {}).then(async () => {
+    const current = await ScreenOrientation.getOrientationAsync();
+    const isLandscape = current === ScreenOrientation.Orientation.LANDSCAPE_LEFT
+      || current === ScreenOrientation.Orientation.LANDSCAPE_RIGHT
+      || (current === ScreenOrientation.Orientation.UNKNOWN && fallbackLandscape);
+    await ScreenOrientation.lockAsync(isLandscape ? ScreenOrientation.OrientationLock.PORTRAIT : ScreenOrientation.OrientationLock.LANDSCAPE);
+  }).catch(onError);
+  playerOrientationQueues.set(player, next);
+}
+let videoOrientationQueue = Promise.resolve();
+let pendingVideoOrientationCount = 0;
+function ensureVideoOrientation(isLandscape: boolean, fallbackLandscape: boolean, isActive: () => boolean): Promise<void> {
+  pendingVideoOrientationCount += 1;
+  const operation = videoOrientationQueue.catch(() => {}).then(async () => {
+    if (!isActive()) return;
+    const current = await ScreenOrientation.getOrientationAsync();
+    const currentIsLandscape = current === ScreenOrientation.Orientation.LANDSCAPE_LEFT
+      || current === ScreenOrientation.Orientation.LANDSCAPE_RIGHT
+      || (current === ScreenOrientation.Orientation.UNKNOWN && fallbackLandscape);
+    if (!isActive() || currentIsLandscape === isLandscape) return;
+    await ScreenOrientation.lockAsync(isLandscape ? ScreenOrientation.OrientationLock.LANDSCAPE : ScreenOrientation.OrientationLock.PORTRAIT);
+  });
+  const settledOperation = operation.finally(() => { pendingVideoOrientationCount = Math.max(0, pendingVideoOrientationCount - 1); });
+  videoOrientationQueue = settledOperation.catch(() => {});
+  return settledOperation;
+}
 function formatPlayerTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return "00:00";
   const total = Math.floor(seconds);
@@ -313,6 +349,8 @@ function PlayerModal({
   });
   const [seconds, setSeconds] = useState(0);
   const [duration, setDuration] = useState(video.duration || 0);
+  const windowDimensions = useWindowDimensions();
+  const [orientationReady, setOrientationReady] = useState(() => video.width > 0 && video.height > 0 && pendingVideoOrientationCount === 0 && (video.width > video.height) === (windowDimensions.width > windowDimensions.height));
   const [playing, setPlaying] = useState(true);
   const [controls, setControls] = useState(true);
   const controlsRef = useRef(true);
@@ -327,9 +365,20 @@ function PlayerModal({
   const [zoomOpen, setZoomOpen] = useState(false);
   const [longPressTip, setLongPressTip] = useState("");
   const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const longPressReleaseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const longPressTipLabelRef = useRef("");
+  const longPressTipReleasedRef = useRef(false);
+  const longPressTipAutoHideElapsedRef = useRef(false);
+  const longPressTipReleaseElapsedRef = useRef(false);
+  const actionButtonRefs = useRef<Record<string, React.ElementRef<typeof Pressable> | null>>({});
+  const [longPressTipAnchorX, setLongPressTipAnchorX] = useState(0);
+  const [longPressTipWidth, setLongPressTipWidth] = useState<number | null>(null);
   const hideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const tapTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pendingTap = useRef<{ side: "left" | "right"; controlsBefore: boolean } | null>(null);
+  const pendingTap = useRef<SideTap | null>(null);
+  const seekSequence = useRef<SideSeekSequence | null>(null);
+  const seekSequenceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const seekHintTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [controlsAnim] = useState(() => new Animated.Value(1));
   const safeInsets = useSafeAreaInsets();
   const [seeking, setSeeking] = useState(false);
@@ -337,6 +386,13 @@ function PlayerModal({
   const videoView = useRef<VideoView>(null);
   const [viewportWidth, setViewportWidth] = useState(1);
   const [viewportHeight, setViewportHeight] = useState(1);
+  const playerLeftInset = Math.max(8, safeInsets.left + 8);
+  const playerRightInset = Math.max(8, safeInsets.right + 8);
+  const topActionDiameter = Math.max(36, Math.min(44, (viewportWidth - playerLeftInset - playerRightInset - 58) / 6));
+  const topActionIconSize = Math.round(topActionDiameter * (24 / 44));
+  const topActionTextSize = Math.round(topActionDiameter * (18 / 44));
+  const transportButtonSize = Math.max(16, Math.min(32, (viewportWidth - 84) / 7));
+  const transportIconSize = Math.max(14, Math.min(26, Math.round(transportButtonSize - 2)));
   const [locked, setLocked] = useState(false);
   const [unlockVisible, setUnlockVisible] = useState(false);
   const unlockTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -360,12 +416,54 @@ function PlayerModal({
   }, [onPlaybackStarted, player, video]);
   useEffect(() => {
     void Brightness.getBrightnessAsync().then((value) => { originalBrightness.current = value; }).catch(() => {});
-    const lock = video.width && video.height && video.width > video.height
-      ? ScreenOrientation.OrientationLock.LANDSCAPE
-      : ScreenOrientation.OrientationLock.PORTRAIT;
-    void ScreenOrientation.lockAsync(lock).catch(() => {});
-    return () => { void ScreenOrientation.unlockAsync().catch(() => {}); void Brightness.setBrightnessAsync(originalBrightness.current).catch(() => {}); if (unlockTimer.current) clearTimeout(unlockTimer.current); };
+    return () => { void Brightness.setBrightnessAsync(originalBrightness.current).catch(() => {}); if (unlockTimer.current) clearTimeout(unlockTimer.current); };
   }, [video.id, video.width, video.height]);
+  useEffect(() => {
+    let active = true;
+    let dimensionsResolved = false;
+    let nativeReadPending = false;
+    let fallbackTrackSize: { width: number; height: number } | null = null;
+    const applyDimensions = (width: number, height: number) => {
+      if (!active || dimensionsResolved || width <= 0 || height <= 0) return;
+      dimensionsResolved = true;
+      const targetLandscape = width > height;
+      if (targetLandscape !== (windowDimensions.width > windowDimensions.height)) setOrientationReady(false);
+      void ensureVideoOrientation(targetLandscape, windowDimensions.width > windowDimensions.height, () => active).then(() => {
+        if (active) setOrientationReady(true);
+      }).catch(() => {
+        if (active) setHint("Could not apply this video's orientation");
+      });
+    };
+    const acceptTrackSize = (size?: { width: number; height: number } | null) => {
+      if (!size || size.width <= 0 || size.height <= 0) return;
+      if (nativeReadPending) fallbackTrackSize = size;
+      else applyDimensions(size.width, size.height);
+    };
+    const sourceSubscription = player.addListener("sourceLoad", (event) => {
+      acceptTrackSize(event.availableVideoTracks.find((track) => track.size.width > 0 && track.size.height > 0)?.size);
+    });
+    if (video.width > 0 && video.height > 0) {
+      applyDimensions(video.width, video.height);
+    } else {
+      const path = realVideoPath(video);
+      if (path?.startsWith("/")) {
+        nativeReadPending = true;
+        void getVideoMetadata(path, video.fileSize ?? 0, video.modificationTime ?? 0).then((metadata) => {
+          nativeReadPending = false;
+          if (metadata.width > 0 && metadata.height > 0) applyDimensions(metadata.width, metadata.height);
+          else if (fallbackTrackSize) applyDimensions(fallbackTrackSize.width, fallbackTrackSize.height);
+          else acceptTrackSize(player.availableVideoTracks.find((track) => track.size.width > 0 && track.size.height > 0)?.size);
+        }).catch(() => {
+          nativeReadPending = false;
+          if (fallbackTrackSize) applyDimensions(fallbackTrackSize.width, fallbackTrackSize.height);
+          else acceptTrackSize(player.availableVideoTracks.find((track) => track.size.width > 0 && track.size.height > 0)?.size);
+        });
+      } else {
+        acceptTrackSize(player.availableVideoTracks.find((track) => track.size.width > 0 && track.size.height > 0)?.size);
+      }
+    }
+    return () => { active = false; sourceSubscription.remove(); };
+  }, [player, video, windowDimensions.height, windowDimensions.width]);
   useEffect(() => {
     if (Platform.OS === "android") {
       void NavigationBar.setVisibilityAsync("hidden").catch(() => {});
@@ -406,27 +504,44 @@ function PlayerModal({
     if (index >= 0 && index < ordered.length) onSelect(ordered[index]);
   };
 
+  const clearActionTipForControlsHide = useCallback(() => {
+    if (longPressTimer.current) clearTimeout(longPressTimer.current);
+    if (longPressReleaseTimer.current) clearTimeout(longPressReleaseTimer.current);
+    longPressTimer.current = null;
+    longPressReleaseTimer.current = null;
+    longPressTipLabelRef.current = "";
+    longPressTipReleasedRef.current = false;
+    longPressTipAutoHideElapsedRef.current = false;
+    longPressTipReleaseElapsedRef.current = false;
+    setLongPressTip("");
+    setLongPressTipWidth(null);
+  }, []);
   const setControlsVisible = useCallback((visible: boolean) => {
     controlsRef.current = visible;
     setControls(visible);
+    if (!visible) clearActionTipForControlsHide();
     if (hideTimer.current) clearTimeout(hideTimer.current);
     hideTimer.current = visible ? setTimeout(() => {
       controlsRef.current = false;
       setControls(false);
+      clearActionTipForControlsHide();
       hideTimer.current = null;
     }, 3500) : null;
-  }, []);
+  }, [clearActionTipForControlsHide]);
   useEffect(() => {
     controlsRef.current = true;
     hideTimer.current = setTimeout(() => {
-      controlsRef.current = false;
-      setControls(false);
-      hideTimer.current = null;
+      setControlsVisible(false);
     }, 3500);
     return () => {
       if (hideTimer.current) clearTimeout(hideTimer.current);
       if (tapTimer.current) clearTimeout(tapTimer.current);
+      if (longPressTimer.current) clearTimeout(longPressTimer.current);
+      if (longPressReleaseTimer.current) clearTimeout(longPressReleaseTimer.current);
+      if (seekSequenceTimer.current) clearTimeout(seekSequenceTimer.current);
+      if (seekHintTimer.current) clearTimeout(seekHintTimer.current);
       pendingTap.current = null;
+      seekSequence.current = null;
     };
   }, [setControlsVisible]);
   useEffect(() => {
@@ -520,9 +635,35 @@ function PlayerModal({
     } else tapProbe.current = null;
     if (mode) setTimeout(() => setGestureHint(""), 750);
   };
+  const applySeekSequence = useCallback((sequence: SideSeekSequence, seeks: number) => {
+    const nextSequence = { ...sequence, seeks };
+    const direction = sequence.side === "right" ? 1 : -1;
+    const maxDuration = duration || player.duration || video.duration || 0;
+    const rawTarget = sequence.basePosition + direction * 10 * seeks;
+    const target = Math.max(0, maxDuration > 0 ? Math.min(maxDuration, rawTarget) : rawTarget);
+    nextSequence.targetPosition = target;
+    setPlayerTime(player, target);
+    setSeconds(target);
+    seekSequence.current = nextSequence;
+    if (seekSequenceTimer.current) clearTimeout(seekSequenceTimer.current);
+    seekSequenceTimer.current = setTimeout(() => {
+      if (seekSequence.current === nextSequence) {
+        seekSequence.current = null;
+        seekSequenceTimer.current = null;
+        setControlsVisible(nextSequence.controlsBefore);
+      }
+    }, 600);
+    setHint(`${direction > 0 ? "+" : "−"}${10 * seeks}`);
+    if (seekHintTimer.current) clearTimeout(seekHintTimer.current);
+    seekHintTimer.current = setTimeout(() => {
+      setHint("");
+      seekHintTimer.current = null;
+    }, 700);
+  }, [duration, player, setControlsVisible, setHint, video.duration]);
   const handleTap = useCallback((x: number, width: number) => {
     const zone: "left" | "middle" | "right" = x < width / 3 ? "left" : x > (width * 2) / 3 ? "right" : "middle";
     const controlsRead = controlsRef.current;
+    const tapPosition = Number.isFinite(player.currentTime) ? player.currentTime : seconds;
     const probe = tapProbe.current;
     if (probe) probe.handled = true;
     if (locked) {
@@ -534,10 +675,26 @@ function PlayerModal({
     }
     if (zone === "middle") {
       if (tapTimer.current) clearTimeout(tapTimer.current);
+      if (seekSequenceTimer.current) clearTimeout(seekSequenceTimer.current);
+      seekSequenceTimer.current = null;
+      const sequence = seekSequence.current;
+      if (sequence) setControlsVisible(sequence.controlsBefore);
+      seekSequence.current = null;
       tapTimer.current = null;
       pendingTap.current = null;
       togglePlayback();
       onTapDiagnostic({ zone, gesture: "single", controlsBefore: controlsRead, controlsAfter: controlsRef.current, handlerRan: true, handler: "middle-play-pause" });
+      return;
+    }
+    const sequence = seekSequence.current;
+    if (sequence) {
+      if (sequence.side === zone) {
+        applySeekSequence(sequence, sequence.seeks + 1);
+        onTapDiagnostic({ zone, gesture: "single", controlsBefore: controlsRead, controlsAfter: controlsRef.current, handlerRan: true, handler: "seek-sequence-accumulate" });
+      } else {
+        applySeekSequence({ side: zone, controlsBefore: sequence.controlsBefore, basePosition: sequence.targetPosition, targetPosition: sequence.targetPosition, seeks: 0 }, 1);
+        onTapDiagnostic({ zone, gesture: "single", controlsBefore: controlsRead, controlsAfter: controlsRef.current, handlerRan: true, handler: "seek-sequence-side-switch" });
+      }
       return;
     }
     const pending = pendingTap.current;
@@ -545,23 +702,22 @@ function PlayerModal({
       clearTimeout(tapTimer.current);
       tapTimer.current = null;
       pendingTap.current = null;
-      seek((player.currentTime || seconds) + (zone === "right" ? 10 : -10));
-      setHint(zone === "right" ? "+10" : "−10");
-      setTimeout(() => setHint(""), 700);
+      applySeekSequence({ side: zone, controlsBefore: pending.controlsBefore, basePosition: pending.startPosition, targetPosition: pending.startPosition, seeks: 0 }, 1);
       setControlsVisible(pending.controlsBefore);
-      onTapDiagnostic({ zone, gesture: "double", controlsBefore: pending.controlsBefore, controlsAfter: controlsRef.current, handlerRan: true, handler: "double-tap-seek" });
+      onTapDiagnostic({ zone, gesture: "double", controlsBefore: pending.controlsBefore, controlsAfter: controlsRef.current, handlerRan: true, handler: "double-tap-seek-sequence" });
       return;
     }
     if (tapTimer.current) clearTimeout(tapTimer.current);
     const controlsBefore = controlsRef.current;
-    pendingTap.current = { side: zone, controlsBefore };
+    const nextPending: SideTap = { side: zone, controlsBefore, startPosition: tapPosition };
+    pendingTap.current = nextPending;
     setControlsVisible(!controlsBefore);
     tapTimer.current = setTimeout(() => {
-      pendingTap.current = null;
+      if (pendingTap.current === nextPending) pendingTap.current = null;
       tapTimer.current = null;
     }, 300);
     onTapDiagnostic({ zone, gesture: "single", controlsBefore: controlsRead, controlsAfter: controlsRef.current, handlerRan: true, handler: "single-side-toggle" });
-  }, [locked, onTapDiagnostic, player, seconds, seek, setControlsVisible, togglePlayback]);
+  }, [applySeekSequence, locked, onTapDiagnostic, player, seconds, setControlsVisible, setUnlockVisible, togglePlayback]);
   const onTapEnd = useCallback((event: { x: number }) => {
     handleTap(event.x, viewportWidth);
   }, [handleTap, viewportWidth]);
@@ -573,60 +729,102 @@ function PlayerModal({
     // eslint-disable-next-line react-hooks/refs
     .onEnd(onTapEnd), [onTapEnd]);
   const toggleFit = (value: "contain" | "cover" | "fill") => { setFit(value); setZoomOpen(false); };
-  const showActionTip = (label: string) => {
+  const hideActionTip = (label?: string) => {
+    if (label && longPressTipLabelRef.current !== label) return;
     if (longPressTimer.current) clearTimeout(longPressTimer.current);
-    setLongPressTip(label);
-    longPressTimer.current = setTimeout(() => { setLongPressTip(""); longPressTimer.current = null; }, 1500);
-  };
-  const clearActionTip = () => {
-    if (longPressTimer.current) clearTimeout(longPressTimer.current);
+    if (longPressReleaseTimer.current) clearTimeout(longPressReleaseTimer.current);
     longPressTimer.current = null;
+    longPressReleaseTimer.current = null;
+    longPressTipLabelRef.current = "";
+    longPressTipReleasedRef.current = false;
+    longPressTipAutoHideElapsedRef.current = false;
+    longPressTipReleaseElapsedRef.current = false;
     setLongPressTip("");
+    setLongPressTipWidth(null);
   };
-  const renderActionButton = (key: string, label: string, content: React.ReactNode, onPress: () => void, inactive = false) => (
-    <Pressable key={key} accessibilityLabel={label} onLongPress={() => showActionTip(label)} onPressOut={clearActionTip} onPress={onPress} delayLongPress={400} style={[styles.playerActionButton, inactive && styles.playerActionInactive]}>
-      <View style={styles.playerActionCircle}>{content}</View>
-      {longPressTip === label ? <View pointerEvents="none" style={styles.longPressTip}><Text style={styles.longPressTipText}>{label}</Text></View> : null}
-    </Pressable>
-  );
+  const showActionTip = (label: string, key: string) => {
+    if (longPressTimer.current) clearTimeout(longPressTimer.current);
+    if (longPressReleaseTimer.current) clearTimeout(longPressReleaseTimer.current);
+    longPressTipLabelRef.current = label;
+    longPressTipReleasedRef.current = false;
+    longPressTipAutoHideElapsedRef.current = false;
+    longPressTipReleaseElapsedRef.current = false;
+    setLongPressTip(label);
+    setLongPressTipAnchorX(0);
+    setLongPressTipWidth(null);
+    actionButtonRefs.current[key]?.measureInWindow((x) => {
+      if (longPressTipLabelRef.current === label) setLongPressTipAnchorX(x);
+    });
+    longPressTimer.current = setTimeout(() => {
+      longPressTimer.current = null;
+      longPressTipAutoHideElapsedRef.current = true;
+      if (!longPressTipReleasedRef.current || longPressTipReleaseElapsedRef.current) hideActionTip(label);
+    }, ACTION_TIP_AUTO_HIDE_MS);
+  };
+  const clearActionTip = (label: string) => {
+    if (longPressTipLabelRef.current !== label) return;
+    longPressTipReleasedRef.current = true;
+    if (longPressTipAutoHideElapsedRef.current) {
+      if (longPressTipReleaseElapsedRef.current) hideActionTip(label);
+      return;
+    }
+    if (longPressReleaseTimer.current) clearTimeout(longPressReleaseTimer.current);
+    longPressReleaseTimer.current = setTimeout(() => {
+      longPressReleaseTimer.current = null;
+      longPressTipReleaseElapsedRef.current = true;
+      if (longPressTipAutoHideElapsedRef.current) hideActionTip(label);
+    }, ACTION_TIP_MIN_AFTER_RELEASE_MS);
+  };
+  const renderActionButton = (key: string, label: string, content: React.ReactNode, onPress: () => void, active = false) => {
+    const tipWidth = longPressTipWidth ?? Math.ceil(label.length * 9 + 30);
+    const tipLeft = Math.max(-longPressTipAnchorX, Math.min(0, viewportWidth - longPressTipAnchorX - tipWidth));
+    return (
+      <Pressable ref={(node) => { actionButtonRefs.current[key] = node; }} key={key} accessibilityLabel={label} onLongPress={() => showActionTip(label, key)} onPressOut={() => clearActionTip(label)} onPress={onPress} delayLongPress={400} style={[styles.playerActionButton, { width: topActionDiameter, height: topActionDiameter }]}>
+        <View style={[styles.playerActionCircle, { width: topActionDiameter, height: topActionDiameter, borderRadius: topActionDiameter / 2, backgroundColor: active ? C.blue : "#1c1c1e" }]}>{content}</View>
+        {longPressTip === label ? <View pointerEvents="none" style={[styles.longPressTip, { width: tipWidth, left: tipLeft }]}><Text numberOfLines={1} ellipsizeMode="clip" onTextLayout={(event) => { if (longPressTipLabelRef.current !== label) return; const textWidth = event.nativeEvent.lines[0]?.width; if (typeof textWidth === "number") { const width = Math.ceil(textWidth + 30); setLongPressTipWidth((current) => current === width ? current : width); } }} style={[styles.longPressTipText, { flexShrink: 0 }]}>{label}</Text></View> : null}
+      </Pressable>
+    );
+  };
 
   return <Modal visible animationType="fade" onRequestClose={() => { if (speedOpen) setSpeedOpen(false); else if (zoomOpen) setZoomOpen(false); else if (abOpen) setAbOpen(false); else onClose(); }} statusBarTranslucent supportedOrientations={["portrait", "landscape", "portrait-upside-down", "landscape-left", "landscape-right"]}>
     <GestureHandlerRootView style={{ flex: 1 }}>
     <View style={styles.playerScreen}>
       <StatusBar hidden />
       <View style={styles.videoViewport} onLayout={(event) => { setViewportWidth(event.nativeEvent.layout.width); setViewportHeight(event.nativeEvent.layout.height); }}>
-        <VideoView ref={videoView} player={player} style={styles.videoView} contentFit={fit} nativeControls={false} allowsPictureInPicture />
+        <VideoView ref={videoView} player={player} style={[styles.videoView, { opacity: orientationReady ? 1 : 0 }]} contentFit={fit} nativeControls={false} allowsPictureInPicture />
         <GestureDetector gesture={tapGesture}><View pointerEvents="box-only" style={StyleSheet.absoluteFill} onTouchStart={(event) => beginGesture(event.nativeEvent.locationX, event.nativeEvent.locationY)} onTouchMove={(event) => updateGesture(event.nativeEvent.locationX, event.nativeEvent.locationY)} onTouchEnd={finishGesture} /></GestureDetector>
         {playerError ? <View style={styles.playerError}><Text style={styles.playerErrorTitle}>Unable to play this video</Text><Text style={styles.playerErrorCopy}>Source tried: {sourceUri}</Text><Text style={styles.playerErrorCopy}>Player error: {playerError}</Text></View> : null}
         {(hint || gestureHint) ? <View pointerEvents="none" style={styles.playerHint}><Text style={styles.playerHintText}>{gestureHint || hint}</Text></View> : null}
         {locked && unlockVisible ? <Pressable onTouchEnd={(event) => event.stopPropagation()} onPress={() => { setLocked(false); setUnlockVisible(false); setControlsVisible(true); }} style={styles.unlockButton}><Text style={styles.unlockText}>Unlock</Text></Pressable> : null}
         <Animated.View pointerEvents={controls && !locked ? "box-none" : "none"} style={[styles.playerControls, { opacity: controlsAnim }]}>
-          <Animated.View pointerEvents="box-none" style={[styles.playerTop, { paddingTop: Math.max(8, safeInsets.top), paddingLeft: Math.max(8, safeInsets.left + 8), paddingRight: Math.max(8, safeInsets.right + 8), transform: [{ translateY: controlsAnim.interpolate({ inputRange: [0, 1], outputRange: [-260, 0] }) }] }]}>
+          <Animated.View pointerEvents="box-none" style={[styles.playerTop, { paddingTop: Math.max(8, safeInsets.top), paddingLeft: playerLeftInset, paddingRight: playerRightInset, transform: [{ translateY: controlsAnim.interpolate({ inputRange: [0, 1], outputRange: [-260, 0] }) }] }]}>
             <View pointerEvents="box-none" style={styles.playerTitleRow}>
               <IconButton name="arrow-back" label="Back" onPress={onClose} />
               <Text pointerEvents="none" numberOfLines={1} ellipsizeMode="tail" style={styles.playerTitle}>{video.filename}</Text>
             </View>
-            <View pointerEvents="box-none" style={styles.topActions}>
-              {renderActionButton("ab", "A - B Repeat", <View style={styles.abActionGlyph}><Text style={styles.abActionText}>A→</Text><Text style={styles.abActionText}>←B</Text></View>, () => setAbOpen((value) => !value))}
-              {renderActionButton("speed", "Speed", <Text style={styles.speedActionText}>{Number(speed.toFixed(2))}X</Text>, () => setSpeedOpen(true))}
-              {renderActionButton("screenshot", "Screenshot", <MCI name="scan-helper" size={34} color="#fff" />, () => setHint("Screenshot requires native capture support"))}
-              {renderActionButton("rotation", "Rotation", <MCI name="rotate-3d-variant" size={34} color="#fff" />, () => { const isLandscape = video.width >= video.height; const target = isLandscape ? ScreenOrientation.OrientationLock.PORTRAIT : ScreenOrientation.OrientationLock.LANDSCAPE; void ScreenOrientation.lockAsync(target).catch(() => setHint("Rotation is not supported on this device")); })}
-              {renderActionButton("shuffle", "Shuffle", <Ionicons name="shuffle" size={31} color="#fff" />, () => setShuffle((value) => !value))}
-              {renderActionButton("loop", loop === 0 ? "Loop off" : loop === 1 ? "Loop list" : "Loop one", <View style={styles.loopActionGlyph}><MCI name="repeat" size={30} color="#fff" />{loop === 2 ? <Text style={styles.loopOne}>1</Text> : null}</View>, cycleLoop, loop === 0)}
-            </View>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.topActions} contentContainerStyle={styles.topActionsContent}>
+              {renderActionButton("ab", "A - B Repeat", <View style={styles.abActionGlyph}><Text style={[styles.abActionText, { fontSize: topActionTextSize, lineHeight: topActionTextSize }]}>A→</Text><Text style={[styles.abActionText, { fontSize: topActionTextSize, lineHeight: topActionTextSize }]}>←B</Text></View>, () => setAbOpen((value) => !value), pointA !== null || pointB !== null)}
+              {renderActionButton("speed", "Speed", <Text style={[styles.speedActionText, { fontSize: topActionTextSize }]}>{Number(speed.toFixed(2))}X</Text>, () => setSpeedOpen(true), speed !== 1)}
+              {renderActionButton("screenshot", "Screenshot", <View style={{ width: topActionIconSize, height: topActionIconSize, alignItems: "center", justifyContent: "center" }}><MCI name="scan-helper" size={topActionIconSize} color="#fff" /><View style={{ position: "absolute", width: Math.max(5, topActionIconSize * 0.24), height: Math.max(5, topActionIconSize * 0.24), borderWidth: 1, borderColor: "#fff" }} /></View>, () => setHint("Screenshot requires native capture support"))}
+              {renderActionButton("rotation", "Rotation", <MCI name="square-rounded-outline" size={Math.round(topActionIconSize * 0.72)} color="#fff" style={{ transform: [{ rotate: "30deg" }] }} />, () => flipPlayerOrientation(player, viewportWidth > viewportHeight, () => setHint("Rotation is not supported on this device")))}
+              {renderActionButton("shuffle", "Shuffle", <Ionicons name="shuffle" size={topActionIconSize} color="#fff" />, () => setShuffle((value) => !value), shuffle)}
+              {renderActionButton("loop", loop === 0 ? "Loop off" : loop === 1 ? "Loop list" : "Loop one", <View style={[styles.loopActionGlyph, { width: topActionIconSize + 6, height: topActionIconSize + 6 }]}><MCI name="repeat" size={topActionIconSize} color="#fff" />{loop === 2 ? <Text style={styles.loopOne}>1</Text> : null}</View>, cycleLoop, loop !== 0)}
+            </ScrollView>
           </Animated.View>
           <Animated.View pointerEvents="box-none" style={[styles.playerBottom, { paddingBottom: Math.max(16, safeInsets.bottom), transform: [{ translateY: controlsAnim.interpolate({ inputRange: [0, 1], outputRange: [180, 0] }) }] }]}>
             <View pointerEvents="box-none" style={styles.seekRow}><Text pointerEvents="none" style={styles.seekTime}>{formatPlayerTime(seconds)}</Text><Slider value={duration ? seconds / duration : 0} minimumValue={0} maximumValue={1} minimumTrackTintColor={C.blue} maximumTrackTintColor="#66666A" thumbTintColor={C.blue} onSlidingStart={() => setSeeking(true)} onValueChange={(value) => setSeconds(value * duration)} onSlidingComplete={(value) => { seek(value * duration); setSeeking(false); }} style={{ flex: 1 }} /><Text pointerEvents="none" style={styles.seekTime}>{formatPlayerTime(duration)}</Text></View>
             <View pointerEvents="box-none" style={styles.transportRow}>
-              <Pressable onPress={() => { setLocked(true); setControlsVisible(false); setUnlockVisible(false); }} style={styles.transportButton}><Ionicons name="lock-closed-outline" size={31} color="#fff" /></Pressable>
-              <View pointerEvents="box-none" style={styles.transportCenter}>
-                <Pressable onPress={() => moveTo(-1)} style={styles.transportButton}><Ionicons name="play-skip-back" size={32} color="#fff" /></Pressable>
-                <Pressable onPress={togglePlayback} style={styles.transportButton}><Ionicons name={playing ? "pause" : "play"} size={38} color="#fff" /></Pressable>
-                <Pressable onPress={() => moveTo(1)} style={styles.transportButton}><Ionicons name="play-skip-forward" size={32} color="#fff" /></Pressable>
+              <View pointerEvents="box-none" style={[styles.transportLeft, { width: transportButtonSize * 2 + 10 }]}>
+                <Pressable onPress={() => { setLocked(true); setControlsVisible(false); setUnlockVisible(false); }} style={[styles.transportButton, { width: transportButtonSize, height: 44 }]}><Ionicons name="lock-closed-outline" size={transportIconSize} color="#fff" /></Pressable>
               </View>
-              <View pointerEvents="box-none" style={styles.transportRight}>
-                <Pressable onPress={() => setZoomOpen(true)} style={styles.transportButton}><View style={styles.zoomGlyphFrame}><MCI name="arrow-left-right" size={23} color="#fff" /></View></Pressable>
-                <Pressable onPress={() => { void videoView.current?.startPictureInPicture().catch(() => setHint("Picture-in-picture is not available")); }} style={styles.transportButton}><MCI name="picture-in-picture-bottom-right-outline" size={29} color="#fff" /></Pressable>
+              <View pointerEvents="box-none" style={styles.transportCenter}>
+                <Pressable onPress={() => moveTo(-1)} style={[styles.transportButton, { width: transportButtonSize, height: 44 }]}><Ionicons name="play-skip-back" size={transportIconSize} color="#fff" /></Pressable>
+                <Pressable onPress={togglePlayback} style={[styles.transportButton, { width: transportButtonSize, height: 44 }]}><Ionicons name={playing ? "pause" : "play"} size={transportIconSize} color="#fff" /></Pressable>
+                <Pressable onPress={() => moveTo(1)} style={[styles.transportButton, { width: transportButtonSize, height: 44 }]}><Ionicons name="play-skip-forward" size={transportIconSize} color="#fff" /></Pressable>
+              </View>
+              <View pointerEvents="box-none" style={[styles.transportRight, { width: transportButtonSize * 2 + 10 }]}>
+                <Pressable onPress={() => setZoomOpen(true)} style={[styles.transportButton, { width: transportButtonSize, height: 44 }]}><View style={[styles.zoomGlyphFrame, { width: Math.min(30, transportButtonSize), height: 22 }]}><MCI name="arrow-left-right" size={Math.min(22, transportIconSize)} color="#fff" /></View></Pressable>
+                <Pressable onPress={() => { void videoView.current?.startPictureInPicture().catch(() => setHint("Picture-in-picture is not available")); }} style={[styles.transportButton, { width: transportButtonSize, height: 44 }]}><View style={{ width: transportIconSize, height: transportIconSize, alignItems: "center", justifyContent: "center" }}><MCI name="picture-in-picture-bottom-right" size={transportIconSize} color="#fff" /><MCI name="arrow-top-left" size={Math.max(6, Math.round(transportIconSize * 0.42))} color="#fff" style={{ position: "absolute", left: transportIconSize * 0.16, top: transportIconSize * 0.16 }} /></View></Pressable>
               </View>
             </View>
           </Animated.View>
@@ -1312,7 +1510,7 @@ export default function HomeScreen() {
         </Modal>
       </SafeAreaView>
     </Modal>
-    {selectedVideo ? <PlayerModal key={selectedVideo.id} video={selectedVideo} resumeAt={data.progress[selectedVideo.id] ?? 0} playlist={folderVideos} onClose={() => setSelectedVideo(null)} onSelect={selectPlayerVideo} onProgress={persistProgress} onPlaybackStarted={markPlayed} onTapDiagnostic={setLastPlayerTap} /> : null}
+    {selectedVideo ? <PlayerModal key={selectedVideo.id} video={selectedVideo} resumeAt={data.progress[selectedVideo.id] ?? 0} playlist={folderVideos} onClose={() => { void ScreenOrientation.unlockAsync().catch(() => {}); setSelectedVideo(null); }} onSelect={selectPlayerVideo} onProgress={persistProgress} onPlaybackStarted={markPlayed} onTapDiagnostic={setLastPlayerTap} /> : null}
   </SafeAreaView>;
 }
 
@@ -1342,7 +1540,7 @@ const styles = StyleSheet.create({
   advancedBox: { backgroundColor: C.surface, borderRadius: 13, paddingHorizontal: 12, borderWidth: 1, borderColor: C.line }, toggleRow: { minHeight: 57, flexDirection: "row", alignItems: "center", justifyContent: "space-between", borderBottomWidth: StyleSheet.hairlineWidth, borderColor: C.line, paddingVertical: 9 }, switch: { width: 37, height: 21, borderRadius: 12, backgroundColor: "#333840", padding: 3, justifyContent: "center" }, switchOn: { backgroundColor: C.blue }, knob: { width: 15, height: 15, borderRadius: 8, backgroundColor: "#fff" }, knobOn: { alignSelf: "flex-end" }, capabilityNote: { color: C.tertiary, fontSize: 10, lineHeight: 15, paddingVertical: 9 },
   modalActions: { paddingHorizontal: 18, paddingVertical: 12, paddingBottom: 14, borderTopWidth: StyleSheet.hairlineWidth, borderColor: C.line, flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 10 }, cancelButton: { minHeight: 46, paddingHorizontal: 18, justifyContent: "center" }, cancelText: { color: C.secondary, fontSize: 13, fontWeight: "600" },
   playerHeader: { minHeight: 58, flexDirection: "row", alignItems: "center", paddingHorizontal: 10, gap: 8 }, playerInfo: { paddingHorizontal: 20, paddingTop: 22, gap: 7 }, playerMeta: { color: C.secondary, fontSize: 12 }, offlineNote: { color: C.secondary, fontSize: 11, marginTop: 12 }, playerActions: { flexDirection: "row", justifyContent: "center", gap: 32, marginTop: 26 }, skipButton: { width: 78, height: 62, alignItems: "center", justifyContent: "center", gap: 3 }, skipLabel: { color: C.secondary, fontSize: 9 },
-  playerScreen: { flex: 1, backgroundColor: "#000", justifyContent: "center" }, sectionLabel: { height: 20, paddingHorizontal: 18, justifyContent: "center" }, sectionLabelText: { color: C.blue, fontSize: 10, fontWeight: "700", textTransform: "uppercase" }, pathBar: { position: "absolute", bottom: 68, left: 0, right: 0, height: 26, paddingHorizontal: 16, backgroundColor: C.background, flexDirection: "row", alignItems: "center", gap: 7, borderTopWidth: StyleSheet.hairlineWidth, borderColor: C.line }, pathText: { color: C.secondary, flex: 1, fontSize: 10 }, unlockButton: { position: "absolute", top: "48%", alignSelf: "center", zIndex: 5, backgroundColor: "rgba(0,0,0,0.8)", paddingHorizontal: 17, paddingVertical: 11, borderRadius: 20 }, unlockText: { color: "#fff", fontWeight: "700" }, videoViewport: { width: "100%", height: "100%", backgroundColor: "#000", alignItems: "center", justifyContent: "center" }, videoView: { width: "100%", height: "100%" }, playerControls: { ...StyleSheet.absoluteFill, justifyContent: "space-between" }, playerError: { position: "absolute", left: 18, right: 18, top: "36%", padding: 15, borderRadius: 13, backgroundColor: "rgba(35, 18, 20, 0.96)", borderWidth: 1, borderColor: C.red }, playerErrorTitle: { color: "#fff", fontSize: 15, fontWeight: "700", marginBottom: 7 }, playerErrorCopy: { color: "#f3dfe1", fontSize: 11, lineHeight: 16, marginTop: 3 }, playerTop: { width: "100%", paddingHorizontal: 8, paddingBottom: 8, gap: 20, backgroundColor: "rgba(0,0,0,0.38)" }, playerTitleRow: { width: "100%", minHeight: 44, flexDirection: "row", alignItems: "center", gap: 8 }, topActions: { flexDirection: "row", alignItems: "center", justifyContent: "flex-start", gap: 18, minHeight: 60 }, playerActionButton: { width: 60, height: 60, alignItems: "center", justifyContent: "center", position: "relative", overflow: "visible" }, playerActionCircle: { width: 60, height: 60, borderRadius: 30, alignItems: "center", justifyContent: "center", backgroundColor: "#1c1c1e" }, playerActionInactive: { opacity: 0.42 }, abActionGlyph: { alignItems: "center", justifyContent: "center" }, abActionText: { color: "#fff", fontSize: 17, lineHeight: 17, fontWeight: "700" }, speedActionText: { color: "#fff", fontSize: 22, fontWeight: "700" }, longPressTip: { position: "absolute", left: 0, top: 66, zIndex: 50, paddingHorizontal: 15, paddingVertical: 10, borderRadius: 8, backgroundColor: "#eef3e8", elevation: 8 }, longPressTipText: { color: "#202124", fontSize: 14, fontWeight: "500" }, playerTitle: { flex: 1, minWidth: 0, color: "#fff", fontSize: 14, fontWeight: "600" }, quickActions: { alignItems: "center", gap: 18, paddingHorizontal: 18, paddingVertical: 10 }, quickAction: { alignItems: "center", width: 66, gap: 5 }, actionCircle: { width: 42, height: 42, borderRadius: 21, backgroundColor: "rgba(40,40,44,0.92)", alignItems: "center", justifyContent: "center" }, actionActive: { backgroundColor: C.blue }, actionGlyph: { color: "#fff", fontSize: 12, fontWeight: "700" }, actionLabel: { color: "#fff", fontSize: 9 }, playerBottom: { width: "100%", paddingHorizontal: 24, paddingBottom: 18, gap: 12 }, seekRow: { width: "100%", flexDirection: "row", alignItems: "center", gap: 18 }, seekTime: { color: "#fff", fontSize: 16, minWidth: 54, textAlign: "center", fontVariant: ["tabular-nums"] }, transportRow: { width: "100%", flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 8 }, transportCenter: { flexDirection: "row", alignItems: "center", gap: 42, position: "absolute", left: 0, right: 0, justifyContent: "center" }, transportRight: { flexDirection: "row", alignItems: "center", gap: 22 }, transportButton: { width: 44, height: 48, alignItems: "center", justifyContent: "center" }, zoomGlyphFrame: { width: 36, height: 27, borderRadius: 4, borderWidth: 2, borderColor: "#fff", alignItems: "center", justifyContent: "center" }, thumbImage: { ...StyleSheet.absoluteFill, width: "100%", height: "100%", resizeMode: "cover" }, progressTrack: { position: "absolute", bottom: 0, left: 0, right: 0, height: 3, backgroundColor: "rgba(255,255,255,0.35)" }, progressValue: { height: "100%", backgroundColor: C.blue }, selectedItem: { backgroundColor: "#131f31" }, finishedBadge: { position: "absolute", top: 6, left: 6, backgroundColor: C.blue, borderRadius: 5, paddingHorizontal: 5, paddingVertical: 3 }, newBadge: { position: "absolute", top: 6, left: 6, backgroundColor: C.red, borderRadius: 5, paddingHorizontal: 5, paddingVertical: 3 }, newBadgeText: { color: "#fff", fontSize: 8, fontWeight: "800" }, playButton: { width: 54, height: 54, borderRadius: 28, backgroundColor: C.blue, alignItems: "center", justifyContent: "center" }, loopOne: { position: "absolute", color: "#fff", fontSize: 10, fontWeight: "700", right: 0, top: 0 }, loopActionGlyph: { width: 34, height: 34, position: "relative", alignItems: "center", justifyContent: "center" }, playerHint: { position: "absolute", alignSelf: "center", top: "48%", backgroundColor: "rgba(0,0,0,0.75)", paddingHorizontal: 14, paddingVertical: 8, borderRadius: 18 }, playerHintText: { color: "#fff", fontSize: 12 }, abPanel: { position: "absolute", zIndex: 20, right: 16, bottom: 115, width: 245, padding: 13, borderRadius: 14, backgroundColor: "rgba(25,25,27,0.97)" }, zoomPanel: { position: "absolute", zIndex: 21, right: 16, bottom: 115, width: 245, padding: 13, borderRadius: 14, backgroundColor: "rgba(25,25,27,0.97)" }, zoomChoices: { flexDirection: "row", justifyContent: "space-between", gap: 6, marginTop: 12 }, zoomChoice: { flex: 1, paddingVertical: 9, alignItems: "center", borderRadius: 8, backgroundColor: C.raised }, abHeader: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" }, abTitle: { color: "#fff", fontWeight: "700" }, abButtons: { flexDirection: "row", alignItems: "center", justifyContent: "space-around", marginTop: 12 }, abButton: { paddingVertical: 9, paddingHorizontal: 14, borderRadius: 9, backgroundColor: C.raised }, abText: { color: "#fff", fontSize: 12, fontWeight: "600" }, speedLayer: { ...StyleSheet.absoluteFill, zIndex: 30, justifyContent: "center", alignItems: "center", backgroundColor: "rgba(0,0,0,0.48)", paddingHorizontal: 28 }, speedPanel: { padding: 19, borderRadius: 18, backgroundColor: "#202024", gap: 12 }, speedTitle: { color: "#fff", fontSize: 16, fontWeight: "700" }, speedValue: { color: C.blue, fontSize: 22, fontWeight: "700", textAlign: "center" }, speedChips: { flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: 7 }, speedChip: { paddingHorizontal: 10, paddingVertical: 7, borderRadius: 8, backgroundColor: C.chip }, speedChipOn: { backgroundColor: C.blue }, speedChipText: { color: "#fff", fontSize: 11 }, resetSpeed: { color: C.blue, textAlign: "center", fontWeight: "600", paddingVertical: 4 },
+  playerScreen: { flex: 1, backgroundColor: "#000", justifyContent: "center" }, sectionLabel: { height: 20, paddingHorizontal: 18, justifyContent: "center" }, sectionLabelText: { color: C.blue, fontSize: 10, fontWeight: "700", textTransform: "uppercase" }, pathBar: { position: "absolute", bottom: 68, left: 0, right: 0, height: 26, paddingHorizontal: 16, backgroundColor: C.background, flexDirection: "row", alignItems: "center", gap: 7, borderTopWidth: StyleSheet.hairlineWidth, borderColor: C.line }, pathText: { color: C.secondary, flex: 1, fontSize: 10 }, unlockButton: { position: "absolute", top: "48%", alignSelf: "center", zIndex: 5, backgroundColor: "rgba(0,0,0,0.8)", paddingHorizontal: 17, paddingVertical: 11, borderRadius: 20 }, unlockText: { color: "#fff", fontWeight: "700" }, videoViewport: { width: "100%", height: "100%", backgroundColor: "#000", alignItems: "center", justifyContent: "center" }, videoView: { width: "100%", height: "100%" }, playerControls: { ...StyleSheet.absoluteFill, justifyContent: "space-between" }, playerError: { position: "absolute", left: 18, right: 18, top: "36%", padding: 15, borderRadius: 13, backgroundColor: "rgba(35, 18, 20, 0.96)", borderWidth: 1, borderColor: C.red }, playerErrorTitle: { color: "#fff", fontSize: 15, fontWeight: "700", marginBottom: 7 }, playerErrorCopy: { color: "#f3dfe1", fontSize: 11, lineHeight: 16, marginTop: 3 }, playerTop: { width: "100%", paddingHorizontal: 8, paddingBottom: 8, gap: 12, backgroundColor: "rgba(0,0,0,0.38)" }, playerTitleRow: { width: "100%", minHeight: 44, flexDirection: "row", alignItems: "center", gap: 8 }, topActions: { width: "100%", minHeight: 44, flexGrow: 0 }, topActionsContent: { flexDirection: "row", alignItems: "center", gap: 10, paddingRight: 8 }, playerActionButton: { width: 44, height: 44, alignItems: "center", justifyContent: "center", position: "relative", overflow: "visible" }, playerActionCircle: { width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: "#1c1c1e" }, playerActionInactive: { opacity: 0.42 }, abActionGlyph: { alignItems: "center", justifyContent: "center" }, abActionText: { color: "#fff", fontSize: 17, lineHeight: 17, fontWeight: "700" }, speedActionText: { color: "#fff", fontSize: 22, fontWeight: "700" }, longPressTip: { position: "absolute", left: 0, top: 66, zIndex: 50, paddingHorizontal: 15, paddingVertical: 10, borderRadius: 8, backgroundColor: "#eef3e8", elevation: 8 }, longPressTipText: { color: "#202124", fontSize: 14, fontWeight: "500" }, playerTitle: { flex: 1, minWidth: 0, color: "#fff", fontSize: 14, fontWeight: "600" }, quickActions: { alignItems: "center", gap: 18, paddingHorizontal: 18, paddingVertical: 10 }, quickAction: { alignItems: "center", width: 66, gap: 5 }, actionCircle: { width: 42, height: 42, borderRadius: 21, backgroundColor: "rgba(40,40,44,0.92)", alignItems: "center", justifyContent: "center" }, actionActive: { backgroundColor: C.blue }, actionGlyph: { color: "#fff", fontSize: 12, fontWeight: "700" }, actionLabel: { color: "#fff", fontSize: 9 }, playerBottom: { width: "100%", paddingHorizontal: 12, paddingBottom: 18, gap: 12 }, seekRow: { width: "100%", flexDirection: "row", alignItems: "center", gap: 18 }, seekTime: { color: "#fff", fontSize: 16, minWidth: 54, textAlign: "center", fontVariant: ["tabular-nums"] }, transportRow: { width: "100%", flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 8 }, transportLeft: { justifyContent: "center", alignItems: "flex-start" }, transportCenter: { flex: 1, flexDirection: "row", alignItems: "center", gap: 4, justifyContent: "center" }, transportRight: { flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 10 }, transportButton: { width: 32, height: 44, alignItems: "center", justifyContent: "center" }, zoomGlyphFrame: { width: 30, height: 24, borderRadius: 4, borderWidth: 2, borderColor: "#fff", alignItems: "center", justifyContent: "center" }, thumbImage: { ...StyleSheet.absoluteFill, width: "100%", height: "100%", resizeMode: "cover" }, progressTrack: { position: "absolute", bottom: 0, left: 0, right: 0, height: 3, backgroundColor: "rgba(255,255,255,0.35)" }, progressValue: { height: "100%", backgroundColor: C.blue }, selectedItem: { backgroundColor: "#131f31" }, finishedBadge: { position: "absolute", top: 6, left: 6, backgroundColor: C.blue, borderRadius: 5, paddingHorizontal: 5, paddingVertical: 3 }, newBadge: { position: "absolute", top: 6, left: 6, backgroundColor: C.red, borderRadius: 5, paddingHorizontal: 5, paddingVertical: 3 }, newBadgeText: { color: "#fff", fontSize: 8, fontWeight: "800" }, playButton: { width: 54, height: 54, borderRadius: 28, backgroundColor: C.blue, alignItems: "center", justifyContent: "center" }, loopOne: { position: "absolute", color: "#fff", fontSize: 10, fontWeight: "700", right: 0, top: 0 }, loopActionGlyph: { width: 34, height: 34, position: "relative", alignItems: "center", justifyContent: "center" }, playerHint: { position: "absolute", alignSelf: "center", top: "48%", backgroundColor: "rgba(0,0,0,0.75)", paddingHorizontal: 14, paddingVertical: 8, borderRadius: 18 }, playerHintText: { color: "#fff", fontSize: 12 }, abPanel: { position: "absolute", zIndex: 20, right: 16, bottom: 115, width: 245, padding: 13, borderRadius: 14, backgroundColor: "rgba(25,25,27,0.97)" }, zoomPanel: { position: "absolute", zIndex: 21, right: 16, bottom: 115, width: 245, padding: 13, borderRadius: 14, backgroundColor: "rgba(25,25,27,0.97)" }, zoomChoices: { flexDirection: "row", justifyContent: "space-between", gap: 6, marginTop: 12 }, zoomChoice: { flex: 1, paddingVertical: 9, alignItems: "center", borderRadius: 8, backgroundColor: C.raised }, abHeader: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" }, abTitle: { color: "#fff", fontWeight: "700" }, abButtons: { flexDirection: "row", alignItems: "center", justifyContent: "space-around", marginTop: 12 }, abButton: { paddingVertical: 9, paddingHorizontal: 14, borderRadius: 9, backgroundColor: C.raised }, abText: { color: "#fff", fontSize: 12, fontWeight: "600" }, speedLayer: { ...StyleSheet.absoluteFill, zIndex: 30, justifyContent: "center", alignItems: "center", backgroundColor: "rgba(0,0,0,0.48)", paddingHorizontal: 28 }, speedPanel: { padding: 19, borderRadius: 18, backgroundColor: "#202024", gap: 12 }, speedTitle: { color: "#fff", fontSize: 16, fontWeight: "700" }, speedValue: { color: C.blue, fontSize: 22, fontWeight: "700", textAlign: "center" }, speedChips: { flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: 7 }, speedChip: { paddingHorizontal: 10, paddingVertical: 7, borderRadius: 8, backgroundColor: C.chip }, speedChipOn: { backgroundColor: C.blue }, speedChipText: { color: "#fff", fontSize: 11 }, resetSpeed: { color: C.blue, textAlign: "center", fontWeight: "600", paddingVertical: 4 },
   extensionInputRow: { flexDirection: "row", gap: 8, marginTop: 5, marginBottom: 8 }, textInput: { minHeight: 46, flex: 1, borderRadius: 11, backgroundColor: C.surface, borderWidth: 1, borderColor: C.line, color: C.text, paddingHorizontal: 12, fontSize: 13 }, addButton: { paddingHorizontal: 14, borderRadius: 11, backgroundColor: C.blue, flexDirection: "row", alignItems: "center", gap: 4 }, addButtonText: { color: "#fff", fontWeight: "700", fontSize: 12 }, extensionChips: { flexDirection: "row", flexWrap: "wrap", gap: 7, marginBottom: 18 }, extensionChip: { flexDirection: "row", alignItems: "center", gap: 5, paddingVertical: 7, paddingHorizontal: 9, borderRadius: 10, backgroundColor: C.surface, borderWidth: 1, borderColor: C.line }, extensionText: { color: C.text, fontSize: 11, fontWeight: "600" }, settingsSectionHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 3 },
   viewBackdrop: { flex: 1, backgroundColor: "rgba(0,0,0,0.68)", justifyContent: "center", alignItems: "center", padding: 18 },
   viewCard: { width: "100%", maxWidth: 560, maxHeight: "92%", backgroundColor: "#2A2A2C", borderRadius: 22, overflow: "hidden" },

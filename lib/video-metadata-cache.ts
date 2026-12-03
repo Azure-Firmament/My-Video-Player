@@ -3,7 +3,7 @@ import { readVideoMetadata, type NativeVideoMetadata } from "@/modules/all-files
 
 export type VideoMetadata = Omit<NativeVideoMetadata, "cacheKey">;
 
-const CACHE_FILE = "my-video-player-video-metadata-v1.json";
+const CACHE_FILE = "my-video-player-video-metadata-v2.json";
 const MAX_CONCURRENT_READS = 2;
 const values = new Map<string, VideoMetadata>();
 const pending = new Map<string, Promise<VideoMetadata>>();
