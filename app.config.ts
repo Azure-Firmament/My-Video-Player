@@ -63,7 +63,7 @@ const config: ExpoConfig & { logoUrl: string } = {
   logoUrl: "https://files.manuscdn.com/user_upload_by_module/session_file/310519663987520430/KiCBqaHJOEpVXrPL.png",
   name: env.appName,
   slug: env.appSlug,
-  version: "1.0.19",
+  version: "1.0.20",
   extra: {
     ...publicRuntime,
   },

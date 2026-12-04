@@ -65,7 +65,7 @@ import {
 } from "@/lib/library-settings";
 import { loadCachedLibrary, saveCachedLibrary, type GrantedFolder } from "@/lib/media-cache";
 import { scanAllFilesStorage } from "@/lib/all-files-scan";
-import { getAllFilesStorageRoots, isAllFilesAccessGranted, openAllFilesAccessSettings } from "@/modules/all-files-access";
+import { captureVideoFrame, configureLegacyPictureInPicture, getAllFilesStorageRoots, isAllFilesAccessGranted, openAllFilesAccessSettings } from "@/modules/all-files-access";
 
 const ACTION_TIP_AUTO_HIDE_MS = 1000;
 const ACTION_TIP_MIN_AFTER_RELEASE_MS = 500;
@@ -172,18 +172,15 @@ function createPlayerGesture(controller: QuickSpeedController, viewportWidth: nu
     .onTouchesDown((event) => zoom.updateTouchCount(event.numberOfTouches))
     .onTouchesUp((event) => zoom.updateTouchCount(event.numberOfTouches))
     .onEnd((event) => { if (!zoom.multiTouchSequence) controller.handleTap(event.x); });
-  const quickSpeed = Gesture.LongPress()
-    .minDuration(QUICK_SPEED_LONG_PRESS_MS)
-    .numberOfPointers(1)
-    .maxDistance(12)
+  const quickSpeed = Gesture.Pan()
+    .activateAfterLongPress(QUICK_SPEED_LONG_PRESS_MS)
+    .minPointers(1)
+    .maxPointers(1)
     .runOnJS(true)
     .onTouchesDown((event) => zoom.updateTouchCount(event.numberOfTouches))
     .onTouchesUp((event) => zoom.updateTouchCount(event.numberOfTouches))
     .onStart((event) => { if (!zoom.multiTouchSequence) controller.start(event.x, viewportWidth); })
-    .onTouchesMove((event) => {
-      const touch = event.allTouches[0];
-      if (touch) controller.move(touch.x);
-    })
+    .onUpdate((event) => controller.move(event.x))
     .onEnd(() => controller.stop())
     .onFinalize(() => controller.stop());
   const pinch = Gesture.Pinch().runOnJS(true)
@@ -408,6 +405,10 @@ function displayName(fileName: string): string {
   if (fileName.startsWith(".")) return fileName;
   const match = fileName.match(/^(.+)\.([A-Za-z0-9]{1,6})$/);
   return match?.[1] ? match[1] : fileName;
+}
+function screenshotBaseName(fileName: string): string {
+  const finalDot = fileName.lastIndexOf(".");
+  return finalDot > 0 && finalDot < fileName.length - 1 ? fileName.slice(0, finalDot) : fileName;
 }
 
 const C = {
@@ -643,11 +644,19 @@ function PlayerModal({
   const windowDimensions = useWindowDimensions();
   const [orientationReady, setOrientationReady] = useState(() => video.width > 0 && video.height > 0 && pendingVideoOrientationCount === 0 && (video.width > video.height) === (windowDimensions.width > windowDimensions.height));
   const [playing, setPlaying] = useState(true);
+  const [pipPlaybackActive, setPipPlaybackActive] = useState(false);
+  const supportsAndroidPiP = Platform.OS === "android" && Number(Platform.Version) >= 26;
+  const usesLegacyAndroidPiP = supportsAndroidPiP && Number(Platform.Version) < 31;
   const [controls, setControls] = useState(true);
   const controlsRef = useRef(true);
   const [speed, setSpeed] = useState(1);
   const [quickSpeedIndex, setQuickSpeedIndex] = useState(QUICK_SPEED_START_INDEX);
   const [quickSpeedPillMode, setQuickSpeedPillMode] = useState<QuickSpeedPillMode>(null);
+  const [screenshotFeedback, setScreenshotFeedback] = useState<"saved" | "failed" | null>(null);
+  const screenshotLastTapAt = useRef(0);
+  const screenshotFeedbackTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const screenshotMounted = useRef(true);
+  const pipExitPauseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [speedOpen, setSpeedOpen] = useState(false);
   const [abOpen, setAbOpen] = useState(false);
   const [pointA, setPointA] = useState<number | null>(null);
@@ -685,6 +694,7 @@ function PlayerModal({
   const videoView = useRef<VideoView>(null);
   const [viewportWidth, setViewportWidth] = useState(1);
   const [viewportHeight, setViewportHeight] = useState(1);
+  const pipDimensions = useRef({ width: video.width, height: video.height });
   const zoomController = useMemo(() => new PlayerZoomController(
     (mode) => { setFit(mode); forceZoomRender(); },
     (visible, percent) => setZoomLabel({ visible, percent }),
@@ -710,6 +720,57 @@ function PlayerModal({
   useLayoutEffect(() => { quickSpeedController.setLocked(locked); }, [locked, quickSpeedController]);
   useEffect(() => () => quickSpeedController.stop(), [quickSpeedController, video.id]);
   useEffect(() => () => zoomController.dispose(), [zoomController]);
+  useEffect(() => {
+    screenshotMounted.current = true;
+    return () => {
+      screenshotMounted.current = false;
+      if (screenshotFeedbackTimer.current) clearTimeout(screenshotFeedbackTimer.current);
+      screenshotFeedbackTimer.current = null;
+      if (pipExitPauseTimer.current) clearTimeout(pipExitPauseTimer.current);
+      pipExitPauseTimer.current = null;
+      configureLegacyPictureInPicture(false, pipDimensions.current.width, pipDimensions.current.height);
+    };
+  }, []);
+
+  useEffect(() => {
+    const width = pipDimensions.current.width > 0 ? pipDimensions.current.width : viewportWidth;
+    const height = pipDimensions.current.height > 0 ? pipDimensions.current.height : viewportHeight;
+    configureLegacyPictureInPicture(usesLegacyAndroidPiP && pipPlaybackActive, width, height);
+    return () => configureLegacyPictureInPicture(false, width, height);
+  }, [pipPlaybackActive, player, usesLegacyAndroidPiP, video.height, video.id, video.width, viewportHeight, viewportWidth]);
+
+  const captureScreenshot = useCallback(async () => {
+    const now = Date.now();
+    if (now - screenshotLastTapAt.current < 500) return;
+    screenshotLastTapAt.current = now;
+    if (screenshotFeedbackTimer.current) clearTimeout(screenshotFeedbackTimer.current);
+    screenshotFeedbackTimer.current = null;
+    setScreenshotFeedback(null);
+    let saved = false;
+    try {
+      const result = await captureVideoFrame(sourceUri, Math.max(0, Math.round((player.currentTime || 0) * 1000)), screenshotBaseName(video.filename));
+      saved = result.success;
+    } catch { saved = false; }
+    if (!screenshotMounted.current) return;
+    setScreenshotFeedback(saved ? "saved" : "failed");
+    screenshotFeedbackTimer.current = setTimeout(() => {
+      screenshotFeedbackTimer.current = null;
+      if (screenshotMounted.current) setScreenshotFeedback(null);
+    }, 2000);
+  }, [player, sourceUri, video.filename]);
+
+  const handlePictureInPictureStop = useCallback(() => {
+    if (Platform.OS !== "android") return;
+    if (pipExitPauseTimer.current) clearTimeout(pipExitPauseTimer.current);
+    pipExitPauseTimer.current = setTimeout(() => {
+      pipExitPauseTimer.current = null;
+      if (AppState.currentState !== "active" && player.playing) {
+        quickSpeedController.stop();
+        player.pause();
+        setPlaying(false);
+      }
+    }, 1200);
+  }, [player, quickSpeedController]);
 
   const ordered = useMemo(() => playlist.length ? playlist : [video], [playlist, video]);
   useEffect(() => {
@@ -719,10 +780,12 @@ function PlayerModal({
     });
     const playingSubscription = player.addListener("playingChange", (event) => {
       setPlaying(event.isPlaying);
+      setPipPlaybackActive(event.isPlaying);
       if (event.isPlaying) onPlaybackStarted(video);
       else quickSpeedController.stop();
     });
-    return () => { statusSubscription.remove(); playingSubscription.remove(); };
+    const initialPlaybackSync = setTimeout(() => setPipPlaybackActive(player.playing), 0);
+    return () => { clearTimeout(initialPlaybackSync); statusSubscription.remove(); playingSubscription.remove(); };
   }, [onPlaybackStarted, player, quickSpeedController, video]);
   useEffect(() => {
     void Brightness.getBrightnessAsync().then((value) => { originalBrightness.current = value; }).catch(() => {});
@@ -738,6 +801,8 @@ function PlayerModal({
     const applyDimensions = (width: number, height: number) => {
       if (!active || dimensionsResolved || width <= 0 || height <= 0) return;
       dimensionsResolved = true;
+      pipDimensions.current = { width, height };
+      configureLegacyPictureInPicture(usesLegacyAndroidPiP && player.playing, width, height);
       if (manualOrientationVideoIdRef.current === orientationVideo.id) {
         setOrientationReady(true);
         return;
@@ -783,7 +848,7 @@ function PlayerModal({
       if (manualOrientationVideoIdRef.current === orientationVideo.id) manualOrientationVideoIdRef.current = null;
       sourceSubscription.remove();
     };
-  }, [player]);
+  }, [player, usesLegacyAndroidPiP]);
   useEffect(() => {
     if (Platform.OS === "android") {
       void NavigationBar.setVisibilityAsync("hidden").catch(() => {});
@@ -1070,6 +1135,10 @@ function PlayerModal({
   useEffect(() => {
     const subscription = AppState.addEventListener("change", (state) => {
       if (state !== "active") quickSpeedController.stop();
+      else if (pipExitPauseTimer.current) {
+        clearTimeout(pipExitPauseTimer.current);
+        pipExitPauseTimer.current = null;
+      }
     });
     return () => subscription.remove();
   }, [quickSpeedController]);
@@ -1148,10 +1217,11 @@ function PlayerModal({
     <View style={styles.playerScreen}>
       <StatusBar hidden />
       <View ref={playerViewportRef} style={styles.videoViewport} onLayout={(event) => { const { width, height } = event.nativeEvent.layout; zoomController.setLayout(width, height, video.width, video.height, PixelRatio.get()); setViewportWidth(width); setViewportHeight(height); }}>
-        <VideoView ref={videoView} player={player} style={[styles.videoView, { opacity: orientationReady ? 1 : 0, transform: [{ scale: zoomController.renderScale }, { translateX: zoomController.panX }, { translateY: zoomController.panY }] }]} contentFit={fit === "stretch" ? "fill" : "contain"} nativeControls={false} allowsPictureInPicture />
+        <VideoView ref={videoView} player={player} style={[styles.videoView, { opacity: orientationReady ? 1 : 0, transform: [{ scale: zoomController.renderScale }, { translateX: zoomController.panX }, { translateY: zoomController.panY }] }]} contentFit={fit === "stretch" ? "fill" : "contain"} nativeControls={false} allowsPictureInPicture startsPictureInPictureAutomatically={supportsAndroidPiP && pipPlaybackActive} onPictureInPictureStop={handlePictureInPictureStop} />
         <GestureDetector gesture={playerGesture}><View pointerEvents="box-only" style={StyleSheet.absoluteFill} onTouchStart={(event) => beginGesture(event.nativeEvent.locationX, event.nativeEvent.locationY, event.nativeEvent.touches.length)} onTouchMove={(event) => updateGesture(event.nativeEvent.locationX, event.nativeEvent.locationY, event.nativeEvent.touches.length)} onTouchEnd={(event) => finishGesture(event.nativeEvent.touches.length)} onTouchCancel={(event) => finishGesture(event.nativeEvent.touches.length)} /></GestureDetector>
         {quickSpeedPillMode ? <View pointerEvents="none" style={{ position: "absolute", top: Math.max(72, safeInsets.top + 56), alignSelf: "center", flexDirection: "row", alignItems: "center", paddingHorizontal: 8, paddingVertical: 6, borderRadius: 20, backgroundColor: "rgba(20,20,20,0.82)", zIndex: 10 }}>{quickSpeedPillMode === "playing" ? <Text style={{ color: "#fff", fontSize: 14, fontWeight: "600", paddingHorizontal: 6 }}>{quickSpeedText(QUICK_SPEED_STEPS[quickSpeedIndex])} Speed Playing</Text> : QUICK_SPEED_STEPS.slice(quickSpeedVisibleStart, quickSpeedVisibleEnd).map((value, offset) => { const index = quickSpeedVisibleStart + offset; const active = index === quickSpeedIndex; return <Text key={value} style={{ color: "#fff", fontSize: 13, fontWeight: active ? "700" : "400", paddingHorizontal: 7, paddingVertical: 4, borderRadius: 14, backgroundColor: active ? C.blue : "transparent" }}>{quickSpeedText(value)}</Text>; })}</View> : null}
         {zoomLabel.visible ? <View pointerEvents="none" style={{ position: "absolute", top: Math.max(72, safeInsets.top + 56), alignSelf: "center", paddingHorizontal: 14, paddingVertical: 7, borderRadius: 18, backgroundColor: "rgba(20,20,20,0.82)", zIndex: 11 }}><Text style={{ color: "#fff", fontSize: 13, fontWeight: "600" }}>{zoomLabel.percent}%</Text></View> : null}
+        {screenshotFeedback ? <View pointerEvents="none" style={{ position: "absolute", bottom: Math.max(88, safeInsets.bottom + 84), alignSelf: "center", paddingHorizontal: 14, paddingVertical: 7, borderRadius: 18, backgroundColor: "rgba(20,20,20,0.82)", zIndex: 12 }}><Text style={{ color: "#fff", fontSize: 13, fontWeight: "600" }}>{screenshotFeedback === "saved" ? "Screenshot saved" : "Couldn't save screenshot"}</Text></View> : null}
         {playerError ? <View style={styles.playerError}><Text style={styles.playerErrorTitle}>Unable to play this video</Text><Text style={styles.playerErrorCopy}>Source tried: {sourceUri}</Text><Text style={styles.playerErrorCopy}>Player error: {playerError}</Text></View> : null}
         {(hint || gestureHint) ? <View pointerEvents="none" style={styles.playerHint}><Text style={styles.playerHintText}>{gestureHint || hint}</Text></View> : null}
         {locked && unlockVisible ? <Pressable onTouchEnd={(event) => event.stopPropagation()} onPress={() => { setLocked(false); setUnlockVisible(false); setControlsVisible(true); }} style={[styles.unlockButton, { top: Math.max(8, safeInsets.top), left: playerLeftInset }]}><Ionicons name="lock-closed" size={28} color="#fff" /></Pressable> : null}
@@ -1164,7 +1234,9 @@ function PlayerModal({
             <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.topActions} contentContainerStyle={styles.topActionsContent}>
               {renderActionButton("ab", "A - B Repeat", <View style={styles.abActionGlyph}><Text style={[styles.abActionText, { fontSize: topActionTextSize, lineHeight: topActionTextSize }]}>A→</Text><Text style={[styles.abActionText, { fontSize: topActionTextSize, lineHeight: topActionTextSize }]}>←B</Text></View>, toggleAbPanel, pointA !== null || pointB !== null)}
               {renderActionButton("speed", "Speed", <Text style={[styles.speedActionText, { fontSize: topActionTextSize }]}>{Number(speed.toFixed(2))}X</Text>, openSpeedPanel, speed !== 1)}
-              {renderActionButton("screenshot", "Screenshot", <View style={{ width: topActionIconSize, height: topActionIconSize, alignItems: "center", justifyContent: "center" }}><MCI name="scan-helper" size={topActionIconSize} color="#fff" /><View style={{ position: "absolute", width: Math.max(5, topActionIconSize * 0.24), height: Math.max(5, topActionIconSize * 0.24), borderWidth: 1, borderColor: "#fff" }} /></View>, () => setHint("Screenshot requires native capture support"))}
+              <Pressable ref={(node) => { actionButtonRefs.current.screenshot = node; }} key="screenshot" accessibilityLabel="Screenshot" onLongPress={() => showActionTip("Screenshot", "screenshot")} onPressOut={() => clearActionTip("Screenshot")} onPress={captureScreenshot} delayLongPress={400} style={[styles.playerActionButton, { width: topActionDiameter, height: topActionDiameter }]}>
+                <View style={[styles.playerActionCircle, { width: topActionDiameter, height: topActionDiameter, borderRadius: topActionDiameter / 2, backgroundColor: "#1c1c1e" }]}><View style={{ width: topActionIconSize, height: topActionIconSize, alignItems: "center", justifyContent: "center" }}><MCI name="scan-helper" size={topActionIconSize} color="#fff" /><View style={{ position: "absolute", width: Math.max(5, topActionIconSize * 0.24), height: Math.max(5, topActionIconSize * 0.24), borderWidth: 1, borderColor: "#fff" }} /></View></View>
+              </Pressable>
               <Pressable ref={(node) => { actionButtonRefs.current.rotation = node; }} key="rotation" accessibilityLabel="Rotation" onLongPress={() => showActionTip("Rotation", "rotation")} onPressOut={() => clearActionTip("Rotation")} onPress={rotateManually} delayLongPress={400} style={[styles.playerActionButton, { width: topActionDiameter, height: topActionDiameter }]}>
                 <View style={[styles.playerActionCircle, { width: topActionDiameter, height: topActionDiameter, borderRadius: topActionDiameter / 2, backgroundColor: "#1c1c1e" }]}><MCI name="square-rounded-outline" size={Math.round(topActionIconSize * 0.72)} color="#fff" style={{ transform: [{ rotate: "30deg" }] }} /></View>
               </Pressable>
