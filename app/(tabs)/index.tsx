@@ -56,6 +56,9 @@ import {
 import {
   DEFAULT_SETTINGS,
   defaultLocalData,
+  findLastPlayedUnfinishedVideoId,
+  isNewVideo,
+  isPlayHistoryVideoFinished,
   loadLocalData,
   normalizeSettings,
   saveLocalData,
@@ -438,6 +441,7 @@ const SORT_OPTIONS: { key: SortKey; label: string; directions: [string, string] 
   { key: "frameRate", label: "Frame rate", directions: ["Lowest", "Highest"] },
   { key: "type", label: "Type", directions: ["A–Z", "Z–A"] },
 ];
+const SORT_GRID_COLUMNS = 5;
 const FIELDS: { key: MediaField; label: string }[] = [
   { key: "thumbnail", label: "Thumbnail" }, { key: "length", label: "Length" },
   { key: "extension", label: "File extension" }, { key: "playTime", label: "Play time" },
@@ -523,6 +527,10 @@ function canonicalFolderKey(value?: string | null): string {
 function videoFolderKey(video: PlayerVideo): string {
   return canonicalFolderKey(video.folderPath || video.albumId);
 }
+function libraryVideoIdentity(video: PlayerVideo): string {
+  const path = realVideoPath(video);
+  return path ? `path:${canonicalFolderKey(path)}` : `id:${video.id}`;
+}
 function folderEntryKey(folder: VideoFolder): string {
   return canonicalFolderKey(folder.path || folder.videos.find((video) => video.folderPath)?.folderPath || folder.id);
 }
@@ -558,13 +566,13 @@ function EmptyResults({ title, detail, action, onAction }: { title: string; deta
   return <View style={styles.noResults}><Ionicons name="film-outline" size={29} color={C.tertiary} /><Text style={styles.noResultsTitle}>{title}</Text><Text style={styles.noResultsCopy}>{detail}</Text>{action && onAction ? <Pressable style={styles.refreshButton} onPress={onAction}><Text style={styles.refreshText}>{action}</Text></Pressable> : null}</View>;
 }
 
-function FolderCard({ folder, layout, lastPlayed, unplayed, onPress }: { folder: VideoFolder; layout: LibraryLayout; lastPlayed: boolean; unplayed: number; onPress: () => void }) {
+function FolderCard({ folder, layout, lastPlayed, titleColor, unplayed, onPress }: { folder: VideoFolder; layout: LibraryLayout; lastPlayed: boolean; titleColor?: string; unplayed: number; onPress: () => void }) {
   const nestedFolders = immediateSubfolderCount(folder);
   const totalBytes = folder.videos.reduce((total, video) => total + (video.fileSize ?? 0), 0);
   return <Pressable onPress={onPress} style={[styles.folderCard, layout === "grid" && styles.folderGridCard]}>
     <View style={styles.folderGlyph}><Ionicons name="folder" size={49} color={C.folder} />{unplayed ? <View style={styles.folderCountBadge}><Text style={styles.folderCountText}>{unplayed}</Text></View> : null}</View>
     <View style={{ flex: 1, minWidth: 0 }}>
-      <Text numberOfLines={1} style={[styles.folderTitle, lastPlayed && styles.lastPlayed]}>{folder.title}</Text>
+      <Text numberOfLines={1} style={[styles.folderTitle, lastPlayed && styles.lastPlayed, titleColor ? { color: titleColor } : null]}>{folder.title}</Text>
       <View style={styles.folderMetaRow}><Text style={styles.folderCountLabel}>{nestedFolders ? `${nestedFolders} ${nestedFolders === 1 ? "folder" : "folders"}` : `${folder.videos.length} ${folder.videos.length === 1 ? "video" : "videos"}`}</Text><Text style={styles.folderSizeChip}>{formatBytes(totalBytes)}</Text></View>
       <Text numberOfLines={1} style={styles.folderPath}>{folderParentPath(folder)}</Text>
     </View>
@@ -572,8 +580,8 @@ function FolderCard({ folder, layout, lastPlayed, unplayed, onPress }: { folder:
   </Pressable>;
 }
 
-function VideoCard({ video, layout, settings, lastPlayed, playedAt, progress, mark, selected, onPress, onLongPress, onMetadata }: {
-  video: PlayerVideo; layout: LibraryLayout; settings: LibrarySettings; lastPlayed: boolean; playedAt?: number; progress?: number; mark?: MarkState; selected: boolean; onPress: () => void; onLongPress: () => void; onMetadata: (videoId: string, metadata: VideoMetadata) => void;
+function VideoCard({ video, layout, settings, lastPlayed, titleColor, isNew, playedAt, progress, mark, selected, onPress, onLongPress, onMetadata }: {
+  video: PlayerVideo; layout: LibraryLayout; settings: LibrarySettings; lastPlayed: boolean; titleColor?: string; isNew: boolean; playedAt?: number; progress?: number; mark?: MarkState; selected: boolean; onPress: () => void; onLongPress: () => void; onMetadata: (videoId: string, metadata: VideoMetadata) => void;
 }) {
   const [thumb, setThumb] = useState<string | null>(video.thumbnailUri ?? null);
   const directPath = video.id.startsWith("/storage/") ? video.id : null;
@@ -602,12 +610,12 @@ function VideoCard({ video, layout, settings, lastPlayed, playedAt, progress, ma
     settings.fields.path ? video.folderPath ?? video.uri : null,
   ].filter(Boolean);
   return layout === "grid" ? <Pressable onPress={onPress} onLongPress={onLongPress} delayLongPress={380} style={[styles.gridVideo, selected && styles.selectedItem]}>
-    <View style={styles.gridThumb}>{thumb ? <Image source={{ uri: thumb }} style={styles.thumbImage} /> : <Ionicons name="film-outline" size={34} color="#75849A" />}{settings.displayLengthOnThumbnail && settings.fields.length ? <View style={styles.durationBadge}><Text style={styles.durationText}>{formatDuration(video.duration)}</Text></View> : null}{mark === "new" || (!playedAt && mark !== "finished" && mark !== "lastPlayed") ? <View style={styles.newBadge}><Text style={styles.newBadgeText}>NEW</Text></View> : null}{mark === "finished" ? <View style={styles.finishedBadge}><Text style={styles.newBadgeText}>FINISHED</Text></View> : null}{lastPlayed ? <View style={styles.lastDot} /> : null}{progress && video.duration > 0 && progress < video.duration ? <View style={styles.progressTrack}><View style={[styles.progressValue, { width: `${Math.max(0, Math.min(100, progress / video.duration * 100))}%` }]} /></View> : null}</View>
-    <Text numberOfLines={2} style={[styles.gridTitle, lastPlayed && styles.lastPlayed]}>{displayName(video.filename)}</Text>
+    <View style={styles.gridThumb}>{thumb ? <Image source={{ uri: thumb }} style={styles.thumbImage} /> : <Ionicons name="film-outline" size={34} color="#75849A" />}{settings.displayLengthOnThumbnail && settings.fields.length ? <View style={styles.durationBadge}><Text style={styles.durationText}>{formatDuration(video.duration)}</Text></View> : null}{isNew ? <View style={styles.newBadge}><Text style={styles.newBadgeText}>NEW</Text></View> : null}{mark === "finished" ? <View style={styles.finishedBadge}><Text style={styles.newBadgeText}>FINISHED</Text></View> : null}{lastPlayed ? <View style={styles.lastDot} /> : null}{progress && video.duration > 0 && progress < video.duration ? <View style={styles.progressTrack}><View style={[styles.progressValue, { width: `${Math.max(0, Math.min(100, progress / video.duration * 100))}%` }]} /></View> : null}</View>
+    <Text numberOfLines={2} style={[styles.gridTitle, lastPlayed && styles.lastPlayed, titleColor ? { color: titleColor } : null]}>{displayName(video.filename)}</Text>
     <Text numberOfLines={1} style={styles.gridMeta}>{metadata.filter((value) => value !== formatDuration(video.duration)).slice(0, 2).join(" · ") || "Local video"}</Text>
   </Pressable> : <Pressable onPress={onPress} onLongPress={onLongPress} delayLongPress={380} style={[styles.videoRow, selected && styles.selectedItem]}>
     {settings.fields.thumbnail ? <View style={styles.listThumb}>{thumb ? <Image source={{ uri: thumb }} style={styles.thumbImage} /> : <Ionicons name="play" size={19} color={C.blue} />}{settings.displayLengthOnThumbnail && settings.fields.length ? <View style={styles.durationBadge}><Text style={styles.durationText}>{formatDuration(video.duration)}</Text></View> : null}</View> : null}
-    <View style={{ flex: 1, minWidth: 0 }}><Text numberOfLines={1} style={[styles.rowTitle, lastPlayed && styles.lastPlayed]}>{displayName(video.filename)}</Text><Text numberOfLines={1} style={styles.rowDetail}>{!playedAt ? "NEW   ·   " : ""}{metadata.join("   ·   ") || "On this device"}</Text></View>
+    <View style={{ flex: 1, minWidth: 0 }}><Text numberOfLines={1} style={[styles.rowTitle, lastPlayed && styles.lastPlayed, titleColor ? { color: titleColor } : null]}>{displayName(video.filename)}</Text><Text numberOfLines={1} style={styles.rowDetail}>{isNew ? "NEW   ·   " : ""}{metadata.join("   ·   ") || "On this device"}</Text></View>
     <Ionicons name="play-circle-outline" size={25} color={C.secondary} />
   </Pressable>;
 }
@@ -1284,6 +1292,7 @@ export default function HomeScreen() {
   const [allFilesGranted, setAllFilesGranted] = useState(false);
   const [scanProgress, setScanProgress] = useState<{ foldersScanned: number; currentPath: string } | null>(null);
   const [showView, setShowView] = useState(false);
+  const [sortGridWidth, setSortGridWidth] = useState(0);
   const [showSettings, setShowSettings] = useState(false);
   const [showExtensionRegistry, setShowExtensionRegistry] = useState(false);
   const [showAddExtension, setShowAddExtension] = useState(false);
@@ -1305,6 +1314,7 @@ export default function HomeScreen() {
   const [advancedOpen, setAdvancedOpen] = useState(true);
   const videosRef = useRef<PlayerVideo[]>([]);
   const foldersRef = useRef<VideoFolder[]>([]);
+  const persistedLibraryExists = useRef(false);
   const grantedFoldersRef = useRef<GrantedFolder[]>([]);
   const allFilesDirectoryMtimes = useRef<Record<string, number>>({});
   const cacheScanProfile = useRef<{ extensions: string[]; hiddenItemsIncluded: boolean }>({ extensions: [], hiddenItemsIncluded: false });
@@ -1326,6 +1336,7 @@ export default function HomeScreen() {
     setVideos(canonicalVideos);
     setFolders(canonicalFolders);
     setGrantedFolders(canonicalGrants);
+    persistedLibraryExists.current = true;
     void saveCachedLibrary(canonicalVideos, canonicalFolders, canonicalGrants, allFilesDirectoryMtimes.current, cacheScanProfile.current.extensions, cacheScanProfile.current.hiddenItemsIncluded).catch(() => {});
   }, []);
 
@@ -1336,6 +1347,7 @@ export default function HomeScreen() {
       setData(value);
       setDraft(value.settings);
       settingsScanSnapshot.current = { extensions: value.settings.extensions, showHidden: value.settings.showHidden };
+      persistedLibraryExists.current = cached !== null;
       if (cached) {
         allFilesDirectoryMtimes.current = cached.allFilesDirectoryMtimes ?? {};
         cacheScanProfile.current = { extensions: cached.scannedExtensions ?? [], hiddenItemsIncluded: cached.hiddenItemsIncluded ?? false };
@@ -1392,6 +1404,7 @@ export default function HomeScreen() {
       let baseFolders: VideoFolder[] = [];
       let mediaScanError = "";
       let mediaIndexScanned = false;
+      let scanHadErrors = false;
       let permission = await MediaLibrary.getPermissionsAsync(false, ["video"]);
       setVideoAccess(permission.accessPrivileges ?? (permission.granted ? "all" : "none"));
       if (allFiles) {
@@ -1404,6 +1417,7 @@ export default function HomeScreen() {
           onProgress: setScanProgress,
         });
         allFilesDirectoryMtimes.current = pathScan.directoryMtimes;
+        if (roots.length === 0 || pathScan.errors.length > 0) scanHadErrors = true;
         baseVideos = pathScan.videos;
         baseFolders = pathScan.folders;
         if (permission.granted || permission.accessPrivileges === "limited") {
@@ -1429,6 +1443,7 @@ export default function HomeScreen() {
       }
       permission = await MediaLibrary.getPermissionsAsync(false, ["video"]);
       setVideoAccess(permission.accessPrivileges ?? (permission.granted ? "all" : "none"));
+      if (mediaScanError) scanHadErrors = true;
       const refreshedGrants: GrantedFolder[] = [];
       const grantErrors: string[] = [];
       for (const grant of grantedFoldersRef.current) {
@@ -1441,6 +1456,7 @@ export default function HomeScreen() {
           grantErrors.push(`${grant.name}: ${error instanceof Error ? error.message : "Saved folder access failed."}`);
         }
       }
+      if (grantErrors.length > 0) scanHadErrors = true;
       const safVideos = refreshedGrants.flatMap((grant) => grant.videos);
       const safFolders = refreshedGrants.flatMap((grant) => grant.folders);
       if (!allFiles && !mediaIndexScanned && refreshedGrants.length === 0) {
@@ -1454,7 +1470,30 @@ export default function HomeScreen() {
           hiddenItemsIncluded: data.settings.showHidden,
         };
       }
-      commitLibrary(mergeVideos(baseVideos, safVideos), mergeFolders(baseFolders, safFolders), refreshedGrants);
+      const refreshedVideos = mergeVideos(baseVideos, safVideos);
+      const refreshCompleted = !scanHadErrors && (allFiles || mediaIndexScanned || refreshedGrants.length > 0);
+      if (refreshCompleted) {
+        const previousIdentities = new Set(videosRef.current.map(libraryVideoIdentity));
+        const newlyDiscovered = refreshedVideos.filter((video) => !persistedLibraryExists.current || !previousIdentities.has(libraryVideoIdentity(video)));
+        setData((previous) => {
+          const marks = { ...previous.marks };
+          for (const id of previous.autoNewIds) {
+            if (marks[id] === "new") delete marks[id];
+          }
+          const autoNewIds = new Set<string>();
+          for (const video of newlyDiscovered) {
+            const hasPlayRecord = (previous.playedAt[video.id] ?? 0) > 0 || (previous.progress[video.id] ?? 0) > 0;
+            if (!marks[video.id] && !hasPlayRecord) {
+              marks[video.id] = "new";
+              autoNewIds.add(video.id);
+            }
+          }
+          const next = { ...previous, marks, autoNewIds: Array.from(autoNewIds) };
+          void saveLocalData(next);
+          return next;
+        });
+      }
+      commitLibrary(refreshedVideos, mergeFolders(baseFolders, safFolders), refreshedGrants);
       if (grantErrors.length) setNotice(`Saved folder access needs attention: ${grantErrors.join("; ")}`);
       else if (mediaScanError) setNotice(`${mediaScanError} Saved granted folders were still scanned.`);
       setScanned(true);
@@ -1613,6 +1652,11 @@ export default function HomeScreen() {
       return data.settings.ascending ? delta : -delta;
     }) : sorted;
   }, [data.marks, data.playedAt, data.settings.ascending, data.settings.extensions, data.settings.showHidden, data.settings.sort, metadataByVideoId, videos]);
+  const playHistoryVideos = useMemo(() => new Map(videos.map((video) => {
+    const metadata = metadataByVideoId[video.id];
+    return [video.id, metadata ? { ...video, ...metadata } : video] as const;
+  })), [metadataByVideoId, videos]);
+  const lastPlayedUnfinishedVideoId = findLastPlayedUnfinishedVideoId(playHistoryVideos, data);
   const current = currentFolder === null ? undefined : folders.find((folder) => folderEntryKey(folder) === currentFolder);
   const visibleVideoIds = useMemo(() => new Set(sortedVideos.map((video) => video.id)), [sortedVideos]);
   const sortFolderRows = useCallback((rows: VideoFolder[]) => rows.slice().sort((a, b) => {
@@ -1639,6 +1683,8 @@ export default function HomeScreen() {
     .map((folder) => ({ ...folder, id: folderEntryKey(folder), videos: folder.videos.filter((video) => visibleVideoIds.has(video.id)) }))
     .filter((folder) => folder.videos.length > 0 && (data.settings.showHidden || !folder.title.startsWith(".")))), [data.settings.showHidden, folders, sortFolderRows, visibleVideoIds]);
   const folderVideos = useMemo(() => currentFolder === null ? sortedVideos : sortedVideos.filter((video) => videoFolderKey(video) === currentFolder), [currentFolder, sortedVideos]);
+  const currentFolderHistoryLookup = useMemo(() => new Map(folderVideos.map((video) => [video.id, playHistoryVideos.get(video.id) ?? video] as const)), [folderVideos, playHistoryVideos]);
+  const lastPlayedUnfinishedInCurrentFolder = currentFolder !== null ? findLastPlayedUnfinishedVideoId(currentFolderHistoryLookup, data) : undefined;
   const openedChildFolders = useMemo(() => {
     if (currentFolder === null) return [];
     const prefix = `${currentFolder.replace(/\/$/, "")}/`;
@@ -1700,6 +1746,17 @@ export default function HomeScreen() {
     return Array.from(children.entries()).map(([path, items]) => ({ id: `dir:${path}`, title: path.split("/").pop() ?? path, path, videos: items }));
   }, [browsePath, data.settings.showHidden, sortedVideos]);
   const directBrowseVideos = useMemo(() => browsePath ? sortedVideos.filter((video) => video.folderPath === browsePath) : [], [browsePath, sortedVideos]);
+  const browseHistoryVideos = useMemo(() => {
+    if (!browsePath) return [];
+    const directoryPath = canonicalFolderKey(browsePath).replace(/\/+$/, "");
+    const prefix = `${directoryPath}/`;
+    return sortedVideos.filter((video) => {
+      const videoPath = videoFolderKey(video);
+      return videoPath === directoryPath || videoPath.startsWith(prefix);
+    });
+  }, [browsePath, sortedVideos]);
+  const browseHistoryLookup = useMemo(() => new Map(browseHistoryVideos.map((video) => [video.id, playHistoryVideos.get(video.id) ?? video] as const)), [browseHistoryVideos, playHistoryVideos]);
+  const lastPlayedUnfinishedInBrowse = browsePath ? findLastPlayedUnfinishedVideoId(browseHistoryLookup, data) : undefined;
   const folderMode = data.settings.mode === "folders";
   const folderView = currentFolder === null && (data.settings.mode === "all" || folderMode && !browsePath);
   useEffect(() => { if (!folderMode || browsePath || autoEnteredSingleRoot || storageRoots.length !== 1) return; const timer = setTimeout(() => { setBrowsePath(storageRoots[0].path ?? null); setAutoEnteredSingleRoot(true); }, 0); return () => clearTimeout(timer); }, [autoEnteredSingleRoot, browsePath, folderMode, storageRoots]);
@@ -1730,7 +1787,9 @@ export default function HomeScreen() {
   const markPlayed = useCallback((video: PlayerVideo) => {
     setData((previous) => {
       const folderId = video.albumId ?? "device";
-      const next = { ...previous, playedAt: { ...previous.playedAt, [video.id]: Date.now() }, lastPlayedByFolder: { ...previous.lastPlayedByFolder, [folderId]: video.id } };
+      const marks = { ...previous.marks };
+      if (marks[video.id] === "finished" || marks[video.id] === "new") delete marks[video.id];
+      const next = { ...previous, marks, autoNewIds: previous.autoNewIds.filter((id) => id !== video.id), playedAt: { ...previous.playedAt, [video.id]: Date.now() }, lastPlayedByFolder: { ...previous.lastPlayedByFolder, [folderId]: video.id } };
       void saveLocalData(next);
       return next;
     });
@@ -1742,6 +1801,7 @@ export default function HomeScreen() {
       const marks = { ...previous.marks };
       const playedAt = { ...previous.playedAt };
       const lastPlayedByFolder = { ...previous.lastPlayedByFolder };
+      const autoNewIds = previous.autoNewIds.filter((id) => !selectedIds.includes(id));
       const now = Date.now();
       for (const id of selectedIds) {
         if (mark) marks[id] = mark; else delete marks[id];
@@ -1750,7 +1810,7 @@ export default function HomeScreen() {
           if (item) { playedAt[id] = now; lastPlayedByFolder[item.albumId ?? "device"] = item.id; }
         }
       }
-      const next = { ...previous, marks, playedAt, lastPlayedByFolder };
+      const next = { ...previous, marks, autoNewIds, playedAt, lastPlayedByFolder };
       void saveLocalData(next);
       return next;
     });
@@ -1882,14 +1942,14 @@ export default function HomeScreen() {
       key={`folders-${data.settings.layout}`} data={folderMode && !browsePath ? sortFolderRows(storageRoots) : sortFolderRows(visibleFolders)} keyExtractor={(item) => item.id} numColumns={data.settings.layout === "grid" ? 2 : 1}
       contentContainerStyle={[styles.listContent, styles.listFill, !visibleFolders.length && styles.emptyList]} columnWrapperStyle={data.settings.layout === "grid" ? styles.gridRow : undefined}
       refreshControl={<RefreshControl refreshing={busy} onRefresh={() => void scan(false)} tintColor={C.blue} progressBackgroundColor={C.surface} />}
-      renderItem={({ item }) => <FolderCard folder={item} layout={data.settings.layout} lastPlayed={item.videos.some((video) => data.lastPlayedByFolder[video.albumId ?? "device"] === video.id)} unplayed={item.videos.filter((video) => data.marks[video.id] === "new" || (!data.playedAt[video.id] && data.marks[video.id] !== "finished" && data.marks[video.id] !== "lastPlayed")).length} onPress={() => folderMode ? setBrowsePath(item.path ?? null) : openFolder(item)} />}
+      renderItem={({ item }) => <FolderCard folder={item} layout={data.settings.layout} lastPlayed={item.videos.some((video) => data.lastPlayedByFolder[video.albumId ?? "device"] === video.id)} titleColor={folderMode ? item.videos.some((video) => video.id === lastPlayedUnfinishedVideoId) ? C.blue : C.text : data.settings.mode === "all" ? item.videos.some((video) => video.id === lastPlayedUnfinishedVideoId) ? C.blue : C.text : undefined} unplayed={item.videos.filter((video) => isNewVideo(video, data)).length} onPress={() => folderMode ? setBrowsePath(item.path ?? null) : openFolder(item)} />}
       ListEmptyComponent={<EmptyResults title="No video folders" detail="Folders appear when Android's media library contains videos." />}
     /> : <FlatList
       key={`videos-${data.settings.layout}`} data={folderMode && browsePath ? directBrowseVideos : folderVideos} keyExtractor={(item) => item.id} numColumns={data.settings.layout === "grid" ? 2 : 1}
       contentContainerStyle={[styles.listContent, styles.listFill, !(folderMode && browsePath ? directBrowseVideos.length || browseChildren.length : folderVideos.length) && styles.emptyList]} columnWrapperStyle={data.settings.layout === "grid" ? styles.gridRow : undefined}
       refreshControl={<RefreshControl refreshing={busy} onRefresh={() => void scan(false)} tintColor={C.blue} progressBackgroundColor={C.surface} />}
-      ListHeaderComponent={folderMode && browsePath && (browseChildren.length > 0 || directBrowseVideos.length > 0) ? <View>{browseChildren.length ? <><Text style={[styles.folderVideosLabel, { marginTop: 0 }]}>Folders</Text>{sortFolderRows(browseChildren).map((folder) => <FolderCard key={folder.id} folder={folder} layout={data.settings.layout} lastPlayed={folder.videos.some((video) => data.lastPlayedByFolder[video.albumId ?? "device"] === video.id)} unplayed={folder.videos.filter((video) => !data.playedAt[video.id] && data.marks[video.id] !== "finished").length} onPress={() => setBrowsePath(folder.path ?? null)} />)}</> : null}{directBrowseVideos.length ? <Text style={[styles.folderVideosLabel, !browseChildren.length && { marginTop: 0 }]}>Videos</Text> : null}</View> : currentFolder !== null ? <View>{data.settings.mode === "folders" && openedChildFolders.length ? <><Text style={styles.folderVideosLabel}>Folders</Text>{openedChildFolders.map((folder) => <FolderCard key={folder.id} folder={folder} layout={data.settings.layout} lastPlayed={folder.videos.some((video) => data.lastPlayedByFolder[video.albumId ?? "device"] === video.id)} unplayed={folder.videos.filter((video) => data.marks[video.id] === "new" || (!data.playedAt[video.id] && data.marks[video.id] !== "finished" && data.marks[video.id] !== "lastPlayed")).length} onPress={() => openFolder(folder)} />)}</> : null}<Text style={styles.folderVideosLabel}>Videos</Text></View> : undefined}
-      renderItem={({ item }) => <VideoCard video={item} layout={data.settings.layout} settings={data.settings} playedAt={data.playedAt[item.id]} progress={data.progress[item.id]} mark={data.marks[item.id]} selected={selectedIds.includes(item.id)} lastPlayed={data.lastPlayedByFolder[item.albumId ?? "device"] === item.id} onLongPress={() => toggleSelection(item)} onMetadata={receiveVideoMetadata} onPress={() => { if (selectedIds.length) { toggleSelection(item); return; } setSelectedVideo(item); }} /> }
+      ListHeaderComponent={folderMode && browsePath && (browseChildren.length > 0 || directBrowseVideos.length > 0) ? <View>{browseChildren.length ? <><Text style={[styles.folderVideosLabel, { marginTop: 0 }]}>Folders</Text>{sortFolderRows(browseChildren).map((folder) => <FolderCard key={folder.id} folder={folder} layout={data.settings.layout} lastPlayed={folder.videos.some((video) => data.lastPlayedByFolder[video.albumId ?? "device"] === video.id)} titleColor={folder.videos.some((video) => video.id === lastPlayedUnfinishedInBrowse) ? C.blue : C.text} unplayed={folder.videos.filter((video) => isNewVideo(video, data)).length} onPress={() => setBrowsePath(folder.path ?? null)} />)}</> : null}{directBrowseVideos.length ? <Text style={[styles.folderVideosLabel, !browseChildren.length && { marginTop: 0 }]}>Videos</Text> : null}</View> : currentFolder !== null ? <View>{data.settings.mode === "folders" && openedChildFolders.length ? <><Text style={styles.folderVideosLabel}>Folders</Text>{openedChildFolders.map((folder) => <FolderCard key={folder.id} folder={folder} layout={data.settings.layout} lastPlayed={folder.videos.some((video) => data.lastPlayedByFolder[video.albumId ?? "device"] === video.id)} unplayed={folder.videos.filter((video) => isNewVideo(video, data)).length} onPress={() => openFolder(folder)} />)}</> : null}<Text style={styles.folderVideosLabel}>Videos</Text></View> : undefined}
+      renderItem={({ item }) => <VideoCard video={item} layout={data.settings.layout} settings={data.settings} isNew={isNewVideo(item, data)} playedAt={data.playedAt[item.id]} progress={data.progress[item.id]} mark={data.marks[item.id]} selected={selectedIds.includes(item.id)} lastPlayed={data.lastPlayedByFolder[item.albumId ?? "device"] === item.id} titleColor={data.settings.mode === "files" && currentFolder === null ? isPlayHistoryVideoFinished(item, data) ? C.secondary : lastPlayedUnfinishedVideoId === item.id ? C.blue : C.text : data.settings.mode === "all" && currentFolder !== null ? isPlayHistoryVideoFinished(item, data) ? C.secondary : lastPlayedUnfinishedInCurrentFolder === item.id ? C.blue : C.text : folderMode && browsePath ? isPlayHistoryVideoFinished(item, data) ? C.secondary : lastPlayedUnfinishedInBrowse === item.id ? C.blue : C.text : undefined} onLongPress={() => toggleSelection(item)} onMetadata={receiveVideoMetadata} onPress={() => { if (selectedIds.length) { toggleSelection(item); return; } setSelectedVideo(item); }} /> }
       ListEmptyComponent={folderMode && browsePath && browseChildren.length ? undefined : currentFolder !== null ? <EmptyResults title="No videos found in this folder" detail={`Looked for folder key: ${currentFolder}. ${folderEmptyReason}`} /> : folderMode && browsePath ? undefined : <EmptyResults title="No videos here" detail="Try another folder or scan the device again." action="Scan again" onAction={() => void scan()} />}
     />}
     {scanned && !folderView && data.settings.fields.path ? <View style={[styles.pathBar, { bottom: selectedIds.length ? 68 : 0 }]}><Ionicons name="folder-open-outline" size={14} color={C.folder} /><Text numberOfLines={1} style={styles.pathText}>{folderMode ? browsePath ?? "/storage" : folderVideos[0]?.folderPath ?? current?.title ?? "On this device"}</Text></View> : null}
@@ -1905,13 +1965,13 @@ export default function HomeScreen() {
 
     <Modal visible={showView} transparent animationType="fade" onRequestClose={closeView} statusBarTranslucent>
       <View style={styles.viewBackdrop}><Pressable style={StyleSheet.absoluteFill} onPress={closeView} /><View style={styles.viewCard}>
-        <ScrollView contentContainerStyle={styles.viewContent}>
+        <ScrollView style={{ flexShrink: 1 }} contentContainerStyle={styles.viewContent}>
           <View style={styles.viewModeLayout}>
             <View style={styles.modeGroup}><Text style={styles.viewHeading}>View Mode</Text><View style={styles.iconOptions}>{MODE_OPTIONS.map((item) => { const color = draft.mode === item.key ? C.blue : C.secondary; return <Pressable key={item.key} onPress={() => setDraft((value) => ({ ...value, mode: item.key }))} style={styles.iconOption}>{item.key === "all" ? <View style={styles.allFoldersGlyph}><MCI name="folder-outline" size={23} color={color} /><Text style={[styles.allFoldersGlyphText, { color }]}>ALL</Text></View> : <MCI name={item.key === "files" ? "file-document-outline" : "folder-open-outline"} size={23} color={color} />}<Text numberOfLines={1} adjustsFontSizeToFit style={[styles.iconOptionText, draft.mode === item.key && styles.optionSelected]}>{item.label}</Text></Pressable>; })}</View></View>
             <View style={styles.verticalDivider} />
             <View style={styles.layoutGroup}><Text style={styles.viewHeading}>Layout</Text><View style={styles.iconOptions}>{LAYOUT_OPTIONS.map((item) => <Pressable key={item.key} onPress={() => setDraft((value) => ({ ...value, layout: item.key }))} style={styles.iconOption}><MCI name={item.key === "list" ? "view-headline" : "view-grid-outline"} size={23} color={draft.layout === item.key ? C.blue : C.secondary} /><Text numberOfLines={1} style={[styles.iconOptionText, draft.layout === item.key && styles.optionSelected]}>{item.label}</Text></Pressable>)}</View></View>
           </View>
-          <View style={styles.viewSection}><Text style={styles.viewHeading}>Sort</Text><View style={styles.sortIconGrid}>{SORT_OPTIONS.map((option) => <Pressable key={option.key} onPress={() => setDraft((value) => ({ ...value, sort: option.key }))} style={styles.sortIconOption}><SortGlyph sort={option.key} color={draft.sort === option.key ? C.blue : C.secondary} /><Text style={[styles.sortIconLabel, draft.sort === option.key && styles.optionSelected]}>{option.label}</Text></Pressable>)}</View>
+          <View style={styles.viewSection}><Text style={styles.viewHeading}>Sort</Text><View style={styles.sortIconGrid} onLayout={(event) => { const width = event.nativeEvent.layout.width; setSortGridWidth((current) => current === width ? current : width); }}>{SORT_OPTIONS.map((option) => <Pressable key={option.key} onPress={() => setDraft((value) => ({ ...value, sort: option.key }))} style={[styles.sortIconOption, sortGridWidth > 0 ? { width: Math.floor(sortGridWidth / SORT_GRID_COLUMNS) } : null]}><SortGlyph sort={option.key} color={draft.sort === option.key ? C.blue : C.secondary} /><Text style={[styles.sortIconLabel, { maxWidth: "100%", flexShrink: 1 }, draft.sort === option.key && styles.optionSelected]}>{option.label}</Text></Pressable>)}</View>
             <View style={styles.directionControl}><Text style={styles.directionCaption}>Direction</Text><View style={styles.segmented}>{(SORT_OPTIONS.find((option) => option.key === draft.sort) ?? SORT_OPTIONS[0]).directions.map((direction, index) => <Pressable key={direction} onPress={() => setDraft((value) => ({ ...value, ascending: index === 0 }))} style={[styles.segment, draft.ascending === (index === 0) && styles.segmentOn]}><Ionicons name={index === 0 ? "arrow-up" : "arrow-down"} size={14} color={draft.ascending === (index === 0) ? C.blue : C.secondary} /><Text style={[styles.segmentText, draft.ascending === (index === 0) && styles.optionSelected]}>{draft.sort === "status" ? (index === 0 ? "Last played first" : "New first") : direction}</Text></Pressable>)}</View></View>
           </View>
           <Pressable style={styles.disclosure} onPress={() => setFieldsOpen((value) => !value)}><Text style={styles.viewHeading}>Fields</Text><Ionicons name={fieldsOpen ? "chevron-up" : "chevron-down"} size={18} color={C.text} /></Pressable>
@@ -1986,7 +2046,7 @@ const styles = StyleSheet.create({
   viewCard: { width: "100%", maxWidth: 560, maxHeight: "92%", backgroundColor: "#2A2A2C", borderRadius: 22, overflow: "hidden" },
   viewContent: { paddingHorizontal: 12, paddingTop: 20, paddingBottom: 14 }, viewModeLayout: { flexDirection: "row", gap: 8, alignItems: "stretch", paddingBottom: 17, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: "rgba(255,255,255,0.25)" },
   viewGroup: { flex: 1 }, modeGroup: { flex: 3, minWidth: 0 }, layoutGroup: { flex: 2, minWidth: 0 }, viewHeading: { color: "#fff", fontSize: 16, fontWeight: "600", marginBottom: 11, letterSpacing: 0, textTransform: "none" }, iconOptions: { flexDirection: "row", flexWrap: "nowrap", gap: 2 }, iconOption: { flex: 1, minWidth: 0, alignItems: "center", gap: 4, paddingVertical: 3 }, iconOptionText: { color: C.secondary, fontSize: 9, textAlign: "center", flexShrink: 0 }, allFoldersGlyph: { width: 25, height: 25, alignItems: "center", justifyContent: "center" }, allFoldersGlyphText: { position: "absolute", bottom: 2, right: -6, backgroundColor: C.background, fontSize: 6, fontWeight: "800", paddingHorizontal: 1 }, optionSelected: { color: C.blue, fontWeight: "700" }, verticalDivider: { width: StyleSheet.hairlineWidth, backgroundColor: "rgba(255,255,255,0.25)", marginVertical: 3 },
-  viewSection: { paddingVertical: 16, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: "rgba(255,255,255,0.25)" }, sortIconGrid: { flexDirection: "row", flexWrap: "wrap", rowGap: 11 }, sortIconOption: { width: "20%", minHeight: 50, alignItems: "center", justifyContent: "center", gap: 4 }, sortIconLabel: { color: C.secondary, fontSize: 9, textAlign: "center" }, directionControl: { flexDirection: "row", alignItems: "center", gap: 10, marginTop: 12 }, directionCaption: { color: C.secondary, fontSize: 11 }, segmented: { flex: 1, flexDirection: "row", borderRadius: 10, backgroundColor: "rgba(0,0,0,0.22)", padding: 3 }, segment: { flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 4, minHeight: 32, borderRadius: 8, paddingHorizontal: 4 }, segmentOn: { backgroundColor: "rgba(74,134,232,0.16)", borderWidth: 1, borderColor: C.blue }, segmentText: { color: C.secondary, fontSize: 9 },
+  viewSection: { paddingVertical: 16, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: "rgba(255,255,255,0.25)" }, sortIconGrid: { width: "100%", flexDirection: "row", flexWrap: "wrap", rowGap: 11 }, sortIconOption: { width: "20%", minHeight: 50, alignItems: "center", justifyContent: "center", gap: 4 }, sortIconLabel: { color: C.secondary, fontSize: 9, textAlign: "center" }, directionControl: { flexDirection: "row", alignItems: "center", gap: 10, marginTop: 12 }, directionCaption: { color: C.secondary, fontSize: 11 }, segmented: { flex: 1, flexDirection: "row", borderRadius: 10, backgroundColor: "rgba(0,0,0,0.22)", padding: 3 }, segment: { flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 4, minHeight: 32, borderRadius: 8, paddingHorizontal: 4 }, segmentOn: { backgroundColor: "rgba(74,134,232,0.16)", borderWidth: 1, borderColor: C.blue }, segmentText: { color: C.secondary, fontSize: 9 },
   advancedRows: { paddingTop: 4 }, advancedDisclosure: { marginTop: 16, paddingTop: 15, minHeight: 55, borderTopWidth: StyleSheet.hairlineWidth, borderColor: "rgba(255,255,255,0.25)" }, viewFooter: { minHeight: 61, flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 26, paddingHorizontal: 22, borderTopWidth: StyleSheet.hairlineWidth, borderColor: "rgba(255,255,255,0.18)" }, viewCancel: { color: "#fff", fontWeight: "700", fontSize: 14 }, viewDone: { color: C.blue, fontWeight: "700", fontSize: 14 },
   sortGlyphRow: { flexDirection: "row", alignItems: "center", gap: 1, height: 24 }, sortGlyphText: { fontSize: 14, fontWeight: "800", letterSpacing: -0.5 }, sortGlyphStack: { width: 24, height: 24, alignItems: "center", justifyContent: "center" }, glyphPlayOverlay: { position: "absolute", right: -1, bottom: -1, backgroundColor: "#2A2A2C", borderRadius: 6 }, hdGlyph: { width: 25, height: 19, borderWidth: 1.4, borderRadius: 5, alignItems: "center", justifyContent: "center" }, hdGlyphText: { fontSize: 11, fontWeight: "800" }, frameRateGlyph: { height: 24, alignItems: "center", justifyContent: "center" }, frameBars: { height: 7, flexDirection: "row", alignItems: "flex-end", gap: 2, marginTop: -2 }, frameBar: { width: 3, borderRadius: 1 }, advancedLabel: { fontWeight: "400" },
   registryScreen: { flex: 1, backgroundColor: C.background }, registryHeader: { height: 58, flexDirection: "row", alignItems: "center", gap: 15, paddingHorizontal: 15, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: C.line }, registryBack: { width: 40, height: 42, alignItems: "flex-start", justifyContent: "center" }, registryTitle: { color: C.text, fontSize: 20, fontWeight: "700" }, registryList: { paddingBottom: 8 }, registryRow: { height: 54, flexDirection: "row", justifyContent: "space-between", alignItems: "center", borderBottomWidth: StyleSheet.hairlineWidth, borderColor: C.line, paddingHorizontal: 16 }, registryRowSelected: { backgroundColor: "rgba(74,134,232,0.18)" }, registryRowText: { color: C.text, fontSize: 18, fontWeight: "500", letterSpacing: 0.25, flex: 1 }, registryEmpty: { color: C.secondary, textAlign: "center", marginTop: 45 }, registryBottom: { minHeight: 66, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: C.line, flexDirection: "row", alignItems: "center", justifyContent: "space-around", paddingHorizontal: 25 }, registryAction: { color: C.blue, fontSize: 13, fontWeight: "800", letterSpacing: 0.5, textTransform: "uppercase" }, registryActionDisabled: { opacity: 0.35 }, registryRestore: { width: 44, height: 44, alignItems: "center", justifyContent: "center" }, registryDialogBackdrop: { flex: 1, backgroundColor: "rgba(0,0,0,0.68)", justifyContent: "center", paddingHorizontal: 24 }, registryDialog: { backgroundColor: "#252529", borderRadius: 18, padding: 20 }, registryDialogTitle: { color: "#fff", fontSize: 18, fontWeight: "700", marginBottom: 14 }, registryInput: { minHeight: 46, borderRadius: 10, backgroundColor: C.surface, borderWidth: 1, borderColor: C.line, color: C.text, paddingHorizontal: 12, fontSize: 15 }, registryDialogHint: { color: C.secondary, fontSize: 11, marginTop: 8 }, registryError: { color: "#ff747f", fontSize: 12, marginTop: 8 }, registryDialogActions: { flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 24, marginTop: 22 }, registryCancel: { color: "#fff", fontSize: 14, fontWeight: "700", textTransform: "capitalize" },

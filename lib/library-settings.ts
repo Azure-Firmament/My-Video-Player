@@ -4,6 +4,7 @@ import {
   type LibraryLayout,
   type LibraryMode,
   type MediaField,
+  type PlayerVideo,
   type SortKey,
 } from "@/lib/media";
 
@@ -27,7 +28,42 @@ export type LocalLibraryData = {
   lastPlayedByFolder: Record<string, string>;
   progress: Record<string, number>;
   marks: Record<string, MarkState>;
+  autoNewIds: string[];
 };
+
+export type PlayHistoryVideo = Pick<PlayerVideo, "id" | "duration">;
+export type PlayHistory = Pick<LocalLibraryData, "playedAt" | "progress" | "marks">;
+
+export function isNewVideo(video: Pick<PlayerVideo, "id">, history: Pick<LocalLibraryData, "playedAt" | "progress" | "marks">): boolean {
+  const hasPlayRecord = (history.playedAt[video.id] ?? 0) > 0 || (history.progress[video.id] ?? 0) > 0;
+  return history.marks[video.id] === "new" && !hasPlayRecord;
+}
+
+export function isPlayHistoryVideoFinished(video: PlayHistoryVideo, history: PlayHistory): boolean {
+  if (history.marks[video.id] === "finished") return true;
+  const duration = video.duration;
+  const position = history.progress[video.id] ?? 0;
+  return Number.isFinite(duration) && duration > 0
+    && Number.isFinite(position) && position > 0
+    && position >= duration - 5;
+}
+
+export function findLastPlayedUnfinishedVideoId(
+  videos: ReadonlyMap<string, PlayHistoryVideo>,
+  history: PlayHistory,
+): string | undefined {
+  let latestId: string | undefined;
+  let latestTimestamp = Number.NEGATIVE_INFINITY;
+  for (const [videoId, timestamp] of Object.entries(history.playedAt)) {
+    const video = videos.get(videoId);
+    if (!video || !Number.isFinite(timestamp) || timestamp <= 0 || isPlayHistoryVideoFinished(video, history)) continue;
+    if (timestamp > latestTimestamp) {
+      latestId = videoId;
+      latestTimestamp = timestamp;
+    }
+  }
+  return latestId;
+}
 
 export const DEFAULT_SETTINGS: LibrarySettings = {
   mode: "all",
@@ -55,7 +91,7 @@ const KEY = "darkplay.local-library.v1";
 let pendingWrite: Promise<void> = Promise.resolve();
 
 export function defaultLocalData(): LocalLibraryData {
-  return { settings: DEFAULT_SETTINGS, playedAt: {}, lastPlayedByFolder: {}, progress: {}, marks: {} };
+  return { settings: DEFAULT_SETTINGS, playedAt: {}, lastPlayedByFolder: {}, progress: {}, marks: {}, autoNewIds: [] };
 }
 
 export function normalizeSettings(input: unknown): LibrarySettings {
@@ -120,6 +156,7 @@ export async function loadLocalData(): Promise<LocalLibraryData> {
           : {},
       progress: data.progress && typeof data.progress === "object" ? data.progress : {},
       marks: data.marks && typeof data.marks === "object" ? data.marks : {},
+      autoNewIds: Array.isArray(data.autoNewIds) ? data.autoNewIds.filter((id): id is string => typeof id === "string") : [],
     };
   } catch {
     return defaultLocalData();
