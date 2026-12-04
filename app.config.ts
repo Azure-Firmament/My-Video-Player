@@ -61,11 +61,15 @@ const publicRuntime = {
 
 const config: ExpoConfig & { logoUrl: string } = {
   logoUrl: "https://files.manuscdn.com/user_upload_by_module/session_file/310519663987520430/KiCBqaHJOEpVXrPL.png",
+  owner: "Azure-Firmament",
   name: env.appName,
   slug: env.appSlug,
   version: "1.0.20",
   extra: {
     ...publicRuntime,
+    eas: {
+      projectId: "e9b2c0e8-a5c0-41fa-8e80-a94f4233715d",
+    },
   },
   orientation: "default",
   userInterfaceStyle: "dark",

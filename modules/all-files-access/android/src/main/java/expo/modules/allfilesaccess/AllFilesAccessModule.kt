@@ -21,8 +21,6 @@ import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.Locale
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 
@@ -138,34 +136,36 @@ class AllFilesAccessModule : Module() {
     }
 
     AsyncFunction("captureVideoFrame") { source: String, positionMs: Double, baseName: String ->
-      withContext(Dispatchers.IO) {
-        val context = appContext.reactContext ?: throw IllegalStateException("Android context is unavailable")
-        val retriever = MediaMetadataRetriever()
-        var bitmap: Bitmap? = null
-        var savedUri: Uri? = null
-        try {
-          val sourceUri = Uri.parse(source)
-          when (sourceUri.scheme) {
-            "content" -> retriever.setDataSource(context, sourceUri)
-            "file" -> retriever.setDataSource(sourceUri.path ?: throw IllegalArgumentException("The video file URI has no path."))
-            null, "" -> retriever.setDataSource(source)
-            else -> retriever.setDataSource(context, sourceUri)
-          }
-          val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
-          val requestedMs = positionMs.toLong().coerceAtLeast(0L)
-          val clampedMs = if (durationMs != null && durationMs >= 0L) requestedMs.coerceAtMost(durationMs) else requestedMs
-          bitmap = retriever.getFrameAtTime(clampedMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST)
-            ?: return@withContext mapOf("success" to false, "error" to "No video frame was available at that position.")
-          val saved = synchronized(screenshotSaveLock) { saveScreenshot(context, bitmap!!, baseName, clampedMs) }
+      val context = appContext.reactContext ?: throw IllegalStateException("Android context is unavailable")
+      val retriever = MediaMetadataRetriever()
+      var bitmap: Bitmap? = null
+      var savedUri: Uri? = null
+      try {
+        val sourceUri = Uri.parse(source)
+        when (sourceUri.scheme) {
+          "content" -> retriever.setDataSource(context, sourceUri)
+          "file" -> retriever.setDataSource(sourceUri.path ?: throw IllegalArgumentException("The video file URI has no path."))
+          null, "" -> retriever.setDataSource(source)
+          else -> retriever.setDataSource(context, sourceUri)
+        }
+        val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+        val requestedMs = positionMs.toLong().coerceAtLeast(0L)
+        val clampedMs = if (durationMs != null && durationMs >= 0L) requestedMs.coerceAtMost(durationMs) else requestedMs
+        val frame = retriever.getFrameAtTime(clampedMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST)
+        bitmap = frame
+        if (frame == null) {
+          mapOf("success" to false, "error" to "No video frame was available at that position.")
+        } else {
+          val saved = synchronized(screenshotSaveLock) { saveScreenshot(context, frame, baseName, clampedMs) }
           savedUri = saved.first
           mapOf("success" to true, "uri" to saved.first.toString(), "fileName" to saved.second)
-        } catch (error: Exception) {
-          savedUri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
-          mapOf("success" to false, "error" to (error.message ?: "Could not save the video frame."))
-        } finally {
-          runCatching { bitmap?.recycle() }
-          runCatching { retriever.release() }
         }
+      } catch (error: Exception) {
+        savedUri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
+        mapOf("success" to false, "error" to (error.message ?: "Could not save the video frame."))
+      } finally {
+        runCatching { bitmap?.recycle() }
+        runCatching { retriever.release() }
       }
     }
 
