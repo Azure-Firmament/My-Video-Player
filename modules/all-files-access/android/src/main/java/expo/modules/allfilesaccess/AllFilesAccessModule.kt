@@ -9,7 +9,9 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.os.Environment
+import android.os.StatFs
 import android.util.Rational
 import android.provider.Settings
 import android.provider.MediaStore
@@ -18,9 +20,13 @@ import android.media.MediaScannerConnection
 import android.graphics.Bitmap
 import android.Manifest
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import expo.modules.kotlin.Promise
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 
@@ -52,9 +58,25 @@ object LegacyPictureInPictureBridge {
 
 class AllFilesAccessModule : Module() {
   private val screenshotSaveLock = Any()
+  private val transferLock = Any()
+  private var activeTransfer: TransferJob? = null
+
+  private data class TransferJob(val operationId: String, val cancelled: AtomicBoolean = AtomicBoolean(false))
+  private data class TransferPlan(
+    val sourcePath: String,
+    val source: File,
+    val target: File,
+    val mode: String,
+    val conflictPolicy: String,
+    val forceKeepBoth: Boolean,
+  )
+  private data class TransferTargetChoice(val target: File?, val skippedReason: String? = null, val error: String? = null)
+
+  private class TransferCancelledException : Exception("Transfer cancelled")
 
   override fun definition() = ModuleDefinition {
     Name("AllFilesAccess")
+    Events("onTransferProgress")
 
     Function("isGranted") {
       Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()
@@ -65,18 +87,8 @@ class AllFilesAccessModule : Module() {
     }
 
     Function("getStorageRoots") {
-      val context = appContext.reactContext ?: throw IllegalStateException("Android context is unavailable")
-      val roots = linkedSetOf<String>()
-      roots.add(Environment.getExternalStorageDirectory().absolutePath)
-      java.io.File("/storage").listFiles()?.forEach { mount ->
-        if (mount.isDirectory && mount.name != "emulated" && mount.name != "self") roots.add(mount.absolutePath)
-      }
-      context.getExternalFilesDirs(null).filterNotNull().forEach { appFiles ->
-        val marker = "/Android/data/"
-        val markerIndex = appFiles.absolutePath.indexOf(marker)
-        if (markerIndex > 0) roots.add(appFiles.absolutePath.substring(0, markerIndex))
-      }
-      roots.toTypedArray()
+      if (appContext.reactContext == null) throw IllegalStateException("Android context is unavailable")
+      discoverStorageRootPaths().toTypedArray()
     }
 
     AsyncFunction("listDirectory") { path: String, extensions: List<String> ->
@@ -169,6 +181,203 @@ class AllFilesAccessModule : Module() {
       }
     }
 
+    AsyncFunction("getStorageVolumes") {
+      try {
+        val primaryPath = Environment.getExternalStorageDirectory().absolutePath
+        val primaryCanonicalPath = File(primaryPath).canonicalPath
+        discoverStorageRootPaths().mapNotNull { path ->
+          try {
+            val stat = StatFs(path)
+            val totalBytes = stat.blockCountLong * stat.blockSizeLong
+            val availableBytes = stat.availableBlocksLong * stat.blockSizeLong
+            mapOf<String, Any>(
+              "path" to path,
+              "isPrimary" to (File(path).canonicalPath == primaryCanonicalPath),
+              "totalBytes" to totalBytes,
+              "usedBytes" to (totalBytes - availableBytes).coerceAtLeast(0L),
+            )
+          } catch (_: Exception) {
+            null
+          }
+        }
+      } catch (_: Exception) {
+        emptyList<Map<String, Any>>()
+      }
+    }
+
+    AsyncFunction("listFolders") { path: String ->
+      try {
+        val directory = File(path)
+        if (!directory.isDirectory) return@AsyncFunction emptyList<Map<String, Any>>()
+        val entries = directory.listFiles() ?: return@AsyncFunction emptyList<Map<String, Any>>()
+        val roots = discoverStorageRootPaths().mapNotNull { root -> runCatching { File(root).canonicalPath }.getOrNull() }.toSet()
+        val parentPath = runCatching { directory.canonicalFile.parent ?: "" }.getOrDefault("")
+        val isStorageAndroidDirectory = directory.name.equals("Android", ignoreCase = true) && roots.contains(parentPath)
+        val folders = mutableListOf<Map<String, Any>>()
+        for (entry in entries) {
+          try {
+            if (!entry.isDirectory) continue
+            if (isStorageAndroidDirectory && (entry.name.equals("data", ignoreCase = true) || entry.name.equals("obb", ignoreCase = true))) continue
+            val childCount = try { entry.listFiles()?.count { it.isDirectory } ?: 0 } catch (_: Exception) { 0 }
+            folders.add(mapOf("name" to entry.name, "path" to entry.canonicalPath, "folderCount" to childCount))
+          } catch (_: Exception) {
+            // Ignore a child that cannot be inspected.
+          }
+        }
+        folders.sortWith { first, second ->
+          val firstName = first["name"] as String
+          val secondName = second["name"] as String
+          val hiddenOrder = (if (firstName.startsWith(".")) 0 else 1).compareTo(if (secondName.startsWith(".")) 0 else 1)
+          if (hiddenOrder != 0) hiddenOrder else firstName.compareTo(secondName, ignoreCase = true)
+        }
+        folders
+      } catch (_: Exception) {
+        emptyList<Map<String, Any>>()
+      }
+    }
+
+    AsyncFunction("createFolder") { parentPath: String, name: String ->
+      val cleanName = validatedEntryName(name)
+      if (cleanName == null) {
+        mapOf("success" to false, "path" to null, "error" to "invalid_name")
+      } else {
+        try {
+          val parent = File(parentPath)
+          val target = File(parent, cleanName)
+          when {
+            !parent.isDirectory -> mapOf("success" to false, "path" to null, "error" to "failed")
+            target.exists() -> mapOf("success" to false, "path" to null, "error" to "exists")
+            !parent.canWrite() -> mapOf("success" to false, "path" to null, "error" to "no_permission")
+            target.mkdir() -> {
+              val createdPath = target.absolutePath
+              scanMediaPathsBestEffort(arrayOf(createdPath))
+              mapOf("success" to true, "path" to createdPath, "error" to null)
+            }
+            !parent.canWrite() -> mapOf("success" to false, "path" to null, "error" to "no_permission")
+            else -> mapOf("success" to false, "path" to null, "error" to "failed")
+          }
+        } catch (_: SecurityException) {
+          mapOf("success" to false, "path" to null, "error" to "no_permission")
+        } catch (_: Exception) {
+          mapOf("success" to false, "path" to null, "error" to "failed")
+        }
+      }
+    }
+
+    AsyncFunction("renameEntry") { path: String, newName: String ->
+      val cleanName = validatedEntryName(newName)
+      if (cleanName == null) {
+        mapOf("success" to false, "newPath" to null, "error" to "invalid_name")
+      } else {
+        try {
+          val source = File(path)
+          val parent = source.parentFile
+          if (!source.exists() || parent == null || !parent.isDirectory) {
+            mapOf("success" to false, "newPath" to null, "error" to "failed")
+          } else {
+            val target = File(parent, cleanName)
+            when {
+              target.exists() -> mapOf("success" to false, "newPath" to null, "error" to "exists")
+              !parent.canWrite() -> mapOf("success" to false, "newPath" to null, "error" to "no_permission")
+              source.renameTo(target) -> {
+                val newPath = target.absolutePath
+                scanMediaPathsBestEffort(arrayOf(source.absolutePath, newPath))
+                mapOf("success" to true, "newPath" to newPath, "error" to null)
+              }
+              !parent.canWrite() -> mapOf("success" to false, "newPath" to null, "error" to "no_permission")
+              else -> mapOf("success" to false, "newPath" to null, "error" to "failed")
+            }
+          }
+        } catch (_: SecurityException) {
+          mapOf("success" to false, "newPath" to null, "error" to "no_permission")
+        } catch (_: Exception) {
+          mapOf("success" to false, "newPath" to null, "error" to "failed")
+        }
+      }
+    }
+
+    AsyncFunction("deleteEntries") { paths: List<String> ->
+      val deleted = mutableListOf<String>()
+      val failed = mutableListOf<Map<String, String>>()
+      for (path in paths) {
+        try {
+          val file = File(path)
+          when {
+            file.isDirectory -> failed.add(mapOf("path" to path, "error" to "is_directory"))
+            !file.exists() -> failed.add(mapOf("path" to path, "error" to "not_found"))
+            !file.isFile -> failed.add(mapOf("path" to path, "error" to "failed"))
+            file.parentFile?.canWrite() == false -> failed.add(mapOf("path" to path, "error" to "no_permission"))
+            file.delete() -> {
+              deleted.add(path)
+              scanMediaPathsBestEffort(arrayOf(path))
+            }
+            file.parentFile?.canWrite() == false -> failed.add(mapOf("path" to path, "error" to "no_permission"))
+            else -> failed.add(mapOf("path" to path, "error" to "failed"))
+          }
+        } catch (_: SecurityException) {
+          failed.add(mapOf("path" to path, "error" to "no_permission"))
+        } catch (_: Exception) {
+          failed.add(mapOf("path" to path, "error" to "failed"))
+        }
+      }
+      mapOf("deleted" to deleted, "failed" to failed)
+    }
+
+    AsyncFunction("checkConflicts") { sourcePaths: List<String>, destinationDir: String ->
+      try {
+        val destination = File(destinationDir)
+        sourcePaths.filter { sourcePath ->
+          try { File(destination, File(sourcePath).name).exists() } catch (_: Exception) { false }
+        }
+      } catch (_: Exception) {
+        emptyList<String>()
+      }
+    }
+
+    AsyncFunction("transferEntries") { operationId: String, sourcePaths: List<String>, destinationDir: String, mode: String, conflictPolicy: String, promise: Promise ->
+      val job = synchronized(transferLock) {
+        if (activeTransfer != null) null else TransferJob(operationId).also { activeTransfer = it }
+      }
+      if (job == null) {
+        promise.resolve(transferResult(error = "busy"))
+      } else {
+        try {
+          Thread({
+            val result = try {
+              performTransfer(job, sourcePaths, destinationDir, mode, conflictPolicy)
+            } catch (error: Exception) {
+              transferResult(error = error.message ?: "transfer_failed")
+            }
+            synchronized(transferLock) {
+              if (activeTransfer === job) {
+                if (job.cancelled.get()) {
+                  result["cancelled"] = true
+                  result["success"] = false
+                }
+                activeTransfer = null
+              }
+            }
+            runCatching { promise.resolve(result) }
+          }, "AllFilesAccess-transfer-$operationId").start()
+        } catch (error: Exception) {
+          synchronized(transferLock) { if (activeTransfer === job) activeTransfer = null }
+          promise.resolve(transferResult(error = error.message ?: "transfer_failed"))
+        }
+      }
+    }
+
+    Function("cancelTransfer") { operationId: String ->
+      synchronized(transferLock) {
+        val job = activeTransfer
+        if (job != null && job.operationId == operationId) {
+          job.cancelled.set(true)
+          true
+        } else {
+          false
+        }
+      }
+    }
+
     AsyncFunction("openSettings") {
       val context = appContext.reactContext ?: throw IllegalStateException("Android context is unavailable")
       val activity = appContext.currentActivity ?: throw IllegalStateException("No foreground activity")
@@ -184,6 +393,337 @@ class AllFilesAccessModule : Module() {
         activity.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
       }
     }
+  }
+
+  private fun discoverStorageRootPaths(): LinkedHashSet<String> {
+    val context = appContext.reactContext ?: throw IllegalStateException("Android context is unavailable")
+    val roots = linkedSetOf<String>()
+    roots.add(Environment.getExternalStorageDirectory().absolutePath)
+    java.io.File("/storage").listFiles()?.forEach { mount ->
+      if (mount.isDirectory && mount.name != "emulated" && mount.name != "self") roots.add(mount.absolutePath)
+    }
+    context.getExternalFilesDirs(null).filterNotNull().forEach { appFiles ->
+      val marker = "/Android/data/"
+      val markerIndex = appFiles.absolutePath.indexOf(marker)
+      if (markerIndex > 0) roots.add(appFiles.absolutePath.substring(0, markerIndex))
+    }
+    return roots
+  }
+
+  private fun validatedEntryName(value: String): String? {
+    val name = value.trim()
+    if (name.isEmpty() || name == "." || name == ".." || name.contains('/') || name.contains('\u0000') || name.toByteArray(Charsets.UTF_8).size > 255) return null
+    return name
+  }
+
+  private fun scanMediaPathsBestEffort(paths: Array<String>) {
+    try {
+      val context = appContext.reactContext ?: return
+      MediaScannerConnection.scanFile(context, paths, null, null)
+    } catch (_: Exception) {
+      // Media database refresh is best-effort and must not affect the file operation.
+    }
+  }
+
+  private fun performTransfer(
+    job: TransferJob,
+    sourcePaths: List<String>,
+    destinationDir: String,
+    mode: String,
+    conflictPolicy: String,
+  ): MutableMap<String, Any?> {
+    val done = mutableListOf<Map<String, String>>()
+    val skipped = mutableListOf<Map<String, String>>()
+    val failed = mutableListOf<Map<String, String>>()
+    val scanPaths = linkedSetOf<String>()
+    if (mode != "copy" && mode != "move") return transferResult(error = "invalid_mode")
+    if (conflictPolicy != "replace" && conflictPolicy != "keepBoth" && conflictPolicy != "skip") return transferResult(error = "invalid_conflict_policy")
+
+    val destination = try {
+      File(destinationDir).canonicalFile
+    } catch (_: Exception) {
+      return transferResult(error = "destination_unavailable")
+    }
+    if (!destination.isDirectory || !destination.canWrite()) return transferResult(error = "destination_not_writable")
+    if (isAndroidDataOrObbPath(destination.path)) return transferResult(error = "destination_not_allowed")
+
+    val plans = mutableListOf<TransferPlan>()
+    val reservedTargets = mutableSetOf<String>()
+    var bytesTotal = 0L
+    for (sourcePath in sourcePaths) {
+      if (job.cancelled.get()) break
+      try {
+        val source = File(sourcePath)
+        when {
+          !source.exists() -> failed.add(mapOf("source" to sourcePath, "error" to "source_not_found"))
+          source.isDirectory -> failed.add(mapOf("source" to sourcePath, "error" to "is_directory"))
+          !source.isFile -> failed.add(mapOf("source" to sourcePath, "error" to "not_regular_file"))
+          mode == "move" && source.parentFile?.canonicalPath == destination.path -> skipped.add(mapOf("source" to sourcePath, "reason" to "same_folder"))
+          else -> {
+            val choice = chooseTransferTarget(source, destination, conflictPolicy, reservedTargets)
+            if (choice.error != null) {
+              failed.add(mapOf("source" to sourcePath, "error" to choice.error))
+            } else if (choice.skippedReason != null) {
+              skipped.add(mapOf("source" to sourcePath, "reason" to choice.skippedReason))
+            } else {
+              val target = choice.target ?: throw IllegalStateException("No transfer target was selected.")
+              val forceKeepBoth = target.canonicalPath != File(destination, source.name).canonicalPath && File(destination, source.name).canonicalPath == source.canonicalPath
+              plans.add(TransferPlan(sourcePath, source, target, mode, conflictPolicy, forceKeepBoth))
+              val fileSize = source.length()
+              bytesTotal = if (Long.MAX_VALUE - bytesTotal < fileSize) Long.MAX_VALUE else bytesTotal + fileSize
+            }
+          }
+        }
+      } catch (error: Exception) {
+        failed.add(mapOf("source" to sourcePath, "error" to (error.message ?: "source_check_failed")))
+      }
+    }
+    if (job.cancelled.get()) return transferResult(cancelled = true, done = done, skipped = skipped, failed = failed)
+
+    if (mode == "copy") {
+      val availableBytes = try { StatFs(destination.path).availableBytes } catch (_: Exception) {
+        return transferResult(error = "destination_unavailable", done = done, skipped = skipped, failed = failed)
+      }
+      if (bytesTotal > availableBytes) return transferResult(error = "not_enough_space", done = done, skipped = skipped, failed = failed)
+    }
+
+    var bytesDone = 0L
+    var lastProgressAt = 0L
+    fun emitProgress(name: String, index: Int, force: Boolean) {
+      val now = SystemClock.elapsedRealtime()
+      if (force || now - lastProgressAt >= 200L) {
+        sendTransferProgress(job.operationId, name, index, plans.size, bytesDone, bytesTotal)
+        lastProgressAt = now
+      }
+    }
+
+    for ((zeroIndex, plan) in plans.withIndex()) {
+      if (job.cancelled.get()) break
+      val fileIndex = zeroIndex + 1
+      emitProgress(plan.source.name, fileIndex, true)
+      try {
+        if (!plan.source.isFile) {
+          failed.add(mapOf("source" to plan.sourcePath, "error" to "source_not_found"))
+          continue
+        }
+        var target = plan.target
+        if (target.exists()) {
+          if (plan.forceKeepBoth || plan.conflictPolicy == "keepBoth") {
+            target = findKeepBothTarget(plan.source, destination, reservedTargets)
+          } else if (plan.conflictPolicy == "skip") {
+            skipped.add(mapOf("source" to plan.sourcePath, "reason" to "exists"))
+            continue
+          } else if (target.isDirectory) {
+            failed.add(mapOf("source" to plan.sourcePath, "error" to "target_is_directory"))
+            continue
+          }
+        }
+
+        val sourceModified = plan.source.lastModified()
+        val sourceSize = plan.source.length()
+        if (job.cancelled.get()) break
+        val renamed = if (plan.mode == "move") {
+          synchronized(transferLock) {
+            if (job.cancelled.get()) throw TransferCancelledException()
+            plan.source.renameTo(target)
+          }
+        } else {
+          false
+        }
+        if (renamed) {
+          bytesDone = if (Long.MAX_VALUE - bytesDone < sourceSize) Long.MAX_VALUE else bytesDone + sourceSize
+          done.add(mapOf("source" to plan.sourcePath, "destination" to target.absolutePath))
+          scanPaths.add(target.absolutePath)
+          scanPaths.add(plan.source.absolutePath)
+          continue
+        }
+
+        val temporary = createTransferTemporaryFile(destination)
+        try {
+          copyIntoTemporaryFile(plan.source, temporary, job) { copiedBytes ->
+            bytesDone = if (Long.MAX_VALUE - bytesDone < copiedBytes) Long.MAX_VALUE else bytesDone + copiedBytes
+            emitProgress(plan.source.name, fileIndex, false)
+          }
+          if (temporary.length() != plan.source.length()) throw IllegalStateException("copy_size_mismatch")
+          if (!temporary.setLastModified(sourceModified)) throw IllegalStateException("last_modified_failed")
+          val commitStatus = synchronized(transferLock) {
+            if (job.cancelled.get()) throw TransferCancelledException()
+            if (target.exists()) {
+              if (plan.forceKeepBoth || plan.conflictPolicy == "keepBoth") {
+                target = findKeepBothTarget(plan.source, destination, reservedTargets)
+              } else if (plan.conflictPolicy == "skip") {
+                "skipped"
+              } else if (target.isDirectory || !target.delete()) {
+                throw IllegalStateException("target_replace_failed")
+              } else {
+                "ready"
+              }
+            } else {
+              "ready"
+            }
+            if (target.exists() && plan.conflictPolicy == "skip" && !plan.forceKeepBoth) {
+              "skipped"
+            } else if (!temporary.renameTo(target)) {
+              throw IllegalStateException("destination_commit_failed")
+            } else {
+              scanPaths.add(target.absolutePath)
+              if (plan.mode == "move") {
+                scanPaths.add(plan.source.absolutePath)
+                if (target.length() != plan.source.length()) {
+                  "copy_size_mismatch"
+                } else if (!plan.source.delete()) {
+                  "source_delete_failed"
+                } else {
+                  "done"
+                }
+              } else {
+                "done"
+              }
+            }
+          }
+          when (commitStatus) {
+            "skipped" -> skipped.add(mapOf("source" to plan.sourcePath, "reason" to "exists"))
+            "source_delete_failed" -> failed.add(mapOf("source" to plan.sourcePath, "error" to "source_delete_failed"))
+            "copy_size_mismatch" -> failed.add(mapOf("source" to plan.sourcePath, "error" to "copy_size_mismatch"))
+            "done" -> done.add(mapOf("source" to plan.sourcePath, "destination" to target.absolutePath))
+          }
+        } catch (cancelled: TransferCancelledException) {
+          if (job.cancelled.get()) break
+          failed.add(mapOf("source" to plan.sourcePath, "error" to "transfer_cancelled"))
+        } catch (error: Exception) {
+          failed.add(mapOf("source" to plan.sourcePath, "error" to (error.message ?: "transfer_failed")))
+        } finally {
+          if (temporary.exists()) runCatching { temporary.delete() }
+        }
+      } catch (cancelled: TransferCancelledException) {
+        if (job.cancelled.get()) break
+        failed.add(mapOf("source" to plan.sourcePath, "error" to "transfer_cancelled"))
+      } catch (error: Exception) {
+        failed.add(mapOf("source" to plan.sourcePath, "error" to (error.message ?: "transfer_failed")))
+      } finally {
+        emitProgress(plan.source.name, fileIndex, true)
+      }
+    }
+
+    if (scanPaths.isNotEmpty()) scanMediaPathsBestEffort(scanPaths.toTypedArray())
+    return transferResult(cancelled = job.cancelled.get(), done = done, skipped = skipped, failed = failed)
+  }
+
+  private fun chooseTransferTarget(
+    source: File,
+    destination: File,
+    conflictPolicy: String,
+    reservedTargets: MutableSet<String>,
+  ): TransferTargetChoice {
+    val candidate = File(destination, source.name)
+    val candidatePath = candidate.canonicalPath
+    val sameFile = candidatePath == source.canonicalPath
+    val conflict = candidate.exists() || candidatePath in reservedTargets
+    if (sameFile || (conflict && conflictPolicy == "keepBoth")) {
+      val alternate = findKeepBothTarget(source, destination, reservedTargets)
+      return TransferTargetChoice(alternate)
+    }
+    if (conflict && conflictPolicy == "skip") return TransferTargetChoice(null, skippedReason = "exists")
+    if (conflict && candidate.isDirectory) return TransferTargetChoice(null, error = "target_is_directory")
+    reservedTargets.add(candidatePath)
+    return TransferTargetChoice(candidate)
+  }
+
+  private fun findKeepBothTarget(source: File, destination: File, reservedTargets: MutableSet<String>): File {
+    val name = source.name
+    val dot = name.lastIndexOf('.').takeIf { it > 0 }
+    val stem = if (dot == null) name else name.substring(0, dot)
+    val extension = if (dot == null) "" else name.substring(dot)
+    var suffix = 1
+    while (true) {
+      val candidate = File(destination, "$stem ($suffix)$extension")
+      val candidatePath = candidate.canonicalPath
+      if (!candidate.exists() && candidatePath !in reservedTargets) {
+        reservedTargets.add(candidatePath)
+        return candidate
+      }
+      suffix += 1
+    }
+  }
+
+  private fun createTransferTemporaryFile(destination: File): File {
+    while (true) {
+      val temporary = File(destination, ".all-files-${UUID.randomUUID()}.part")
+      try {
+        if (temporary.createNewFile()) return temporary
+      } catch (error: Exception) {
+        throw IllegalStateException("temporary_file_create_failed", error)
+      }
+    }
+  }
+
+  private fun copyIntoTemporaryFile(source: File, temporary: File, job: TransferJob, onBytesCopied: (Long) -> Unit) {
+    val buffer = ByteArray(1024 * 1024)
+    try {
+      FileInputStream(source).use { input ->
+        FileOutputStream(temporary).use { output ->
+          while (true) {
+            if (job.cancelled.get()) throw TransferCancelledException()
+            val count = input.read(buffer)
+            if (count < 0) break
+            if (job.cancelled.get()) throw TransferCancelledException()
+            output.write(buffer, 0, count)
+            onBytesCopied(count.toLong())
+          }
+          output.fd.sync()
+        }
+      }
+      if (job.cancelled.get()) throw TransferCancelledException()
+    } catch (error: TransferCancelledException) {
+      runCatching { temporary.delete() }
+      throw error
+    } catch (error: Exception) {
+      runCatching { temporary.delete() }
+      throw error
+    }
+  }
+
+  private fun isAndroidDataOrObbPath(path: String): Boolean {
+    val segments = path.replace('\\', '/').split('/').filter { it.isNotEmpty() }
+    return segments.zipWithNext().any { (parent, child) ->
+      parent.equals("Android", ignoreCase = true) && (child.equals("data", ignoreCase = true) || child.equals("obb", ignoreCase = true))
+    }
+  }
+
+  private fun sendTransferProgress(operationId: String, currentName: String, fileIndex: Int, fileCount: Int, bytesDone: Long, bytesTotal: Long) {
+    try {
+      sendEvent(
+        "onTransferProgress",
+        mapOf(
+          "operationId" to operationId,
+          "currentName" to currentName,
+          "fileIndex" to fileIndex,
+          "fileCount" to fileCount,
+          "bytesDone" to bytesDone,
+          "bytesTotal" to bytesTotal,
+        ),
+      )
+    } catch (_: Exception) {
+      // Progress delivery is best-effort and must not fail the transfer.
+    }
+  }
+
+  private fun transferResult(
+    error: String? = null,
+    cancelled: Boolean = false,
+    done: List<Map<String, String>> = emptyList(),
+    skipped: List<Map<String, String>> = emptyList(),
+    failed: List<Map<String, String>> = emptyList(),
+  ): MutableMap<String, Any?> {
+    val result = linkedMapOf<String, Any?>(
+      "success" to (error == null && !cancelled && failed.isEmpty()),
+      "cancelled" to cancelled,
+      "done" to done,
+      "skipped" to skipped,
+      "failed" to failed,
+    )
+    if (error != null) result["error"] = error
+    return result
   }
 
   private fun saveScreenshot(context: Context, bitmap: Bitmap, baseName: String, positionMs: Long): Pair<Uri, String> {
