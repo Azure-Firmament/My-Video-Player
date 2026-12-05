@@ -101,6 +101,7 @@ type TransferProgressState = TransferProgressEvent & { mode: TransferMode; unsup
 type SideTap = { side: "left" | "right"; controlsBefore: boolean; startPosition: number };
 type SideSeekSequence = { side: "left" | "right"; controlsBefore: boolean; basePosition: number; targetPosition: number; seeks: number };
 
+function createTransferOperationId() { return `transfer-${Date.now()}-${Math.random().toString(36).slice(2)}`; }
 function setPlayerTime(player: ReturnType<typeof useVideoPlayer>, value: number) { player.currentTime = value; }
 function setPlayerRate(player: ReturnType<typeof useVideoPlayer>, value: number) { if (player.playbackRate !== value) player.playbackRate = value; }
 function setPlayerVolume(player: ReturnType<typeof useVideoPlayer>, value: number) { player.volume = value; }
@@ -647,6 +648,10 @@ function PlayerModal({
   resumeAt,
   onPlaybackStarted,
   onTapDiagnostic,
+  playerLoop: loop,
+  setPlayerLoop: setLoop,
+  playerShuffle: shuffle,
+  setPlayerShuffle: setShuffle,
 }: {
   video: PlayerVideo;
   playlist: PlayerVideo[];
@@ -656,6 +661,10 @@ function PlayerModal({
   resumeAt: number;
   onPlaybackStarted: (video: PlayerVideo) => void;
   onTapDiagnostic: (value: PlayerTapDiagnostic) => void;
+  playerLoop: number;
+  setPlayerLoop: React.Dispatch<React.SetStateAction<number>>;
+  playerShuffle: boolean;
+  setPlayerShuffle: React.Dispatch<React.SetStateAction<boolean>>;
 }) {
   const sourceUri = video.uri.startsWith("/") ? `file://${video.uri.split("/").map((part) => encodeURIComponent(part)).join("/")}` : video.uri;
   const player = useVideoPlayer({ uri: sourceUri, contentType: "progressive" }, (instance) => {
@@ -688,8 +697,6 @@ function PlayerModal({
   const [abOpen, setAbOpen] = useState(false);
   const [pointA, setPointA] = useState<number | null>(null);
   const [pointB, setPointB] = useState<number | null>(null);
-  const [loop, setLoop] = useState(0);
-  const [shuffle, setShuffle] = useState(false);
   const [fit, setFit] = useState<ZoomMode>("fit");
   const [zoomOpen, setZoomOpen] = useState(false);
   const [, forceZoomRender] = useReducer((revision: number) => revision + 1, 0);
@@ -1337,6 +1344,8 @@ export default function HomeScreen() {
   const [registryError, setRegistryError] = useState("");
   const [selectedExtensions, setSelectedExtensions] = useState<string[]>([]);
   const extensionBaseRef = useRef<string[]>([]);
+  const [playerLoop, setPlayerLoop] = useState(0);
+  const [playerShuffle, setPlayerShuffle] = useState(false);
   const [selectedVideo, setSelectedVideo] = useState<PlayerVideo | null>(null);
   const [playerPlaylist, setPlayerPlaylist] = useState<PlayerVideo[]>([]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -1344,6 +1353,12 @@ export default function HomeScreen() {
   const [renameValue, setRenameValue] = useState("");
   const [renameError, setRenameError] = useState("");
   const [renameBusy, setRenameBusy] = useState(false);
+  const [batchRenameOpen, setBatchRenameOpen] = useState(false);
+  const [batchRenameVideos, setBatchRenameVideos] = useState<PlayerVideo[]>([]);
+  const [batchRenameName, setBatchRenameName] = useState("");
+  const [batchRenameExtension, setBatchRenameExtension] = useState("");
+  const [batchRenameError, setBatchRenameError] = useState("");
+  const [batchRenameBusy, setBatchRenameBusy] = useState(false);
   const [deleteTargets, setDeleteTargets] = useState<PlayerVideo[]>([]);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const deleteActiveRef = useRef(false);
@@ -1869,6 +1884,34 @@ export default function HomeScreen() {
     setSelectedIds([]);
   };
   const selectedVideos = () => videos.filter((video) => selectedIds.includes(video.id));
+  const selectedVideosInSelectionOrder = () => selectedIds.flatMap((id) => {
+    const video = videos.find((item) => item.id === id);
+    return video ? [video] : [];
+  });
+  const canBatchRenameVideo = (video: PlayerVideo) => {
+    const path = realVideoPath(video);
+    return Boolean(path && path.startsWith("/"));
+  };
+  const batchRenameNameValue = batchRenameName.trim();
+  const batchRenameExtensionInputValue = batchRenameExtension.trim();
+  const batchRenameExtensionValue = batchRenameExtensionInputValue.startsWith(".") ? batchRenameExtensionInputValue.slice(1) : batchRenameExtensionInputValue;
+  const batchRenameRows = batchRenameVideos.map((video, index) => {
+    const finalDot = video.filename.lastIndexOf(".");
+    const hasOwnExtension = finalDot > 0 && finalDot < video.filename.length - 1;
+    const ownBaseName = hasOwnExtension ? video.filename.slice(0, finalDot) : video.filename;
+    const ownExtension = hasOwnExtension ? video.filename.slice(finalDot + 1) : "";
+    const path = realVideoPath(video);
+    const canRename = canBatchRenameVideo(video);
+    const sourcePath = canRename && path ? canonicalFolderKey(path) : null;
+    const baseName = batchRenameNameValue ? `${batchRenameNameValue} (${index + 1})` : ownBaseName;
+    const extension = batchRenameExtensionValue || ownExtension;
+    const previewName = canRename ? extension ? `${baseName}.${extension}` : baseName : video.filename;
+    const targetPath = sourcePath ? `${sourcePath.slice(0, sourcePath.lastIndexOf("/") + 1)}${previewName}` : null;
+    return { video, canRename, sourcePath, targetName: previewName, targetPath, previewName };
+  });
+  const batchRenameSkippedCount = batchRenameRows.filter((row) => !row.canRename).length;
+  const batchRenameExtensionIsValid = /^[A-Za-z0-9]{1,10}$/.test(batchRenameExtensionValue);
+  const batchRenameShowExtensionHint = Boolean(batchRenameExtensionValue && batchRenameExtensionIsValid && !data.settings.extensions.some((extension) => extension.toLowerCase() === batchRenameExtensionValue.toLowerCase()));
   const openDestinationBrowser = (mode: "move" | "copy") => {
     const selected = selectedVideos();
     const selectedParentDirs = selected.flatMap((video) => {
@@ -1960,7 +2003,7 @@ export default function HomeScreen() {
     setMetadataByVideoId(nextMetadata);
   };
   const executeNativeTransfer = async (task: TransferConflictState, conflictPolicy: TransferConflictPolicy) => {
-    const operationId = `transfer-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const operationId = createTransferOperationId();
     setTransferCancelPending(false);
     setTransferProgress({ operationId, mode: task.mode, unsupportedCount: task.unsupportedCount, currentName: "", fileIndex: 0, fileCount: task.sources.length, bytesDone: 0, bytesTotal: 0 });
     let removeProgressListener = () => {};
@@ -2180,7 +2223,23 @@ export default function HomeScreen() {
       setDeleteBusy(false);
     }
   };
+  const openBatchRenameDialog = () => {
+    const selected = selectedVideosInSelectionOrder();
+    if (!selected.some(canBatchRenameVideo)) {
+      setNotice("These videos can't be renamed here");
+      return;
+    }
+    setBatchRenameVideos(selected);
+    setBatchRenameName("");
+    setBatchRenameExtension("");
+    setBatchRenameError("");
+    setBatchRenameOpen(true);
+  };
   const openRenameDialog = () => {
+    if (selectedIds.length >= 2) {
+      openBatchRenameDialog();
+      return;
+    }
     const selected = selectedVideos();
     if (selected.length !== 1) return;
     const video = selected[0];
@@ -2201,6 +2260,98 @@ export default function HomeScreen() {
     setRenameRequest(null);
     setRenameValue("");
     setRenameError("");
+  };
+  const closeBatchRenameDialog = () => {
+    if (batchRenameBusy) return;
+    setBatchRenameOpen(false);
+    setBatchRenameVideos([]);
+    setBatchRenameName("");
+    setBatchRenameExtension("");
+    setBatchRenameError("");
+  };
+  const submitBatchRename = async () => {
+    if (batchRenameBusy) return;
+    const name = batchRenameName.trim();
+    const extensionInput = batchRenameExtension.trim();
+    const extension = extensionInput.startsWith(".") ? extensionInput.slice(1) : extensionInput;
+    if (!name && !extensionInput) return;
+    if (name && (name.includes("/") || (name.length > 0 && name.split("").every((character) => character === ".")))) {
+      setBatchRenameError("Enter a valid name");
+      return;
+    }
+    if (extensionInput && !/^[A-Za-z0-9]{1,10}$/.test(extension)) {
+      setBatchRenameError("Enter a valid extension");
+      return;
+    }
+    if (!name && !extension) return;
+    const targets = batchRenameRows.flatMap((row) => row.canRename && row.sourcePath && row.targetPath
+      ? [{ sourcePath: row.sourcePath, targetPath: row.targetPath, targetName: row.targetName }]
+      : []);
+    if (!targets.length) {
+      setNotice("These videos can't be renamed here");
+      closeBatchRenameDialog();
+      return;
+    }
+    const targetCounts = new Map<string, number>();
+    for (const target of targets) targetCounts.set(target.targetPath, (targetCounts.get(target.targetPath) ?? 0) + 1);
+    if (Array.from(targetCounts.values()).some((count) => count > 1)) {
+      setBatchRenameError("Nothing was renamed: names clash");
+      return;
+    }
+    const changedTargets = targets.filter((target) => target.sourcePath !== target.targetPath);
+    setBatchRenameBusy(true);
+    setBatchRenameError("");
+    const completed: { source: string; destination: string }[] = [];
+    const rollbackBatchRenames = async (entries: { source: string; destination: string }[]) => {
+      let failures = 0;
+      for (const entry of [...entries].reverse()) {
+        const oldName = entry.source.slice(entry.source.lastIndexOf("/") + 1);
+        try {
+          const rollback = await renameEntry(entry.destination, oldName);
+          if (!rollback.success) failures += 1;
+        } catch { failures += 1; }
+      }
+      return failures;
+    };
+    try {
+      let existingTargetCount = 0;
+      for (const target of changedTargets) {
+        try {
+          const info = await FileSystem.getInfoAsync(transferFileUri(target.targetPath));
+          if (info.exists) existingTargetCount += 1;
+        } catch {
+          break;
+        }
+      }
+      if (existingTargetCount > 0) {
+        setBatchRenameError(`Nothing was renamed: ${existingTargetCount} name${existingTargetCount === 1 ? "" : "s"} already ${existingTargetCount === 1 ? "exists" : "exist"}`);
+        return;
+      }
+      for (const target of changedTargets) {
+        const result = await renameEntry(target.sourcePath, target.targetName);
+        if (!result.success) {
+          const rollbackFailures = await rollbackBatchRenames(completed);
+          const reason = result.error === "exists" ? "1 name already exists" : result.error === "no_permission" ? "Permission denied" : result.error === "invalid_name" ? "Enter a valid name" : "Couldn’t rename the files";
+          setBatchRenameError(rollbackFailures ? `Nothing was renamed: ${reason}; rollback failed for ${rollbackFailures} file${rollbackFailures === 1 ? "" : "s"}` : `Nothing was renamed: ${reason}`);
+          return;
+        }
+        completed.push({ source: target.sourcePath, destination: result.newPath });
+      }
+      if (completed.length) await carryLibraryEntryChanges(completed, true);
+      setSelectedIds([]);
+      setBatchRenameOpen(false);
+      setBatchRenameVideos([]);
+      setBatchRenameName("");
+      setBatchRenameExtension("");
+      setBatchRenameError("");
+      setNotice(`Renamed ${completed.length} video${completed.length === 1 ? "" : "s"}`);
+    } catch (error) {
+      const rollbackFailures = await rollbackBatchRenames(completed);
+      const reason = error instanceof Error ? error.message : "Couldn’t rename the files";
+      setBatchRenameError(rollbackFailures ? `Nothing was renamed: ${reason}; rollback failed for ${rollbackFailures} file${rollbackFailures === 1 ? "" : "s"}` : `Nothing was renamed: ${reason}`);
+    } finally {
+      setBatchRenameBusy(false);
+    }
   };
   const submitRename = async () => {
     if (!renameRequest || renameBusy) return;
@@ -2332,7 +2483,7 @@ export default function HomeScreen() {
       <IconButton name="move-outline" label="Move" onPress={() => { if (!transferActiveRef.current) openDestinationBrowser("move"); }} />
       <IconButton name="copy-outline" label="Copy" onPress={() => { if (!transferActiveRef.current) openDestinationBrowser("copy"); }} />
       <IconButton name="flag-outline" label="Mark as" onPress={() => Alert.alert("Mark as", "Choose a state for the selected videos.", [{ text: "Last played", onPress: () => markSelected("lastPlayed") }, { text: "Finished", onPress: () => markSelected("finished") }, { text: "New", onPress: () => markSelected("new") }, { text: "None", onPress: () => markSelected(null) }, { text: "Cancel", style: "cancel" }])} />
-      {selectedIds.length === 1 ? <IconButton name="pencil-outline" label="Rename" onPress={openRenameDialog} /> : null}
+      <IconButton name="pencil-outline" label="Rename" onPress={openRenameDialog} />
       <IconButton name="trash-outline" label="Delete" onPress={openDeleteConfirmation} />
       <IconButton name="close" label="Clear selection" onPress={() => setSelectedIds([])} />
     </View><Text style={styles.bottomCount}>{selectedIds.length} selected</Text><View style={{ flexDirection: "row", gap: 7 }}></View></View> : null}
@@ -2376,6 +2527,27 @@ export default function HomeScreen() {
         <View style={{ flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 24, marginTop: 22 }}>
           <Pressable disabled={renameBusy} onPress={closeRenameDialog}><Text style={{ color: C.blue, fontSize: 13, fontWeight: "700", letterSpacing: 0.4 }}>CANCEL</Text></Pressable>
           <Pressable disabled={renameBusy} onPress={() => { void submitRename(); }}><Text style={{ color: C.blue, fontSize: 13, fontWeight: "700", letterSpacing: 0.4, opacity: renameBusy ? 0.55 : 1 }}>RENAME</Text></Pressable>
+        </View>
+      </View></View>
+    </Modal>
+
+    <Modal visible={batchRenameOpen} transparent animationType="fade" onRequestClose={closeBatchRenameDialog} statusBarTranslucent>
+      <View style={styles.transferModalBackdrop}><View style={styles.transferDialog}>
+        <Text style={styles.transferDialogTitle}>Batch Rename</Text>
+        <ScrollView style={{ maxHeight: 76, marginTop: 12 }} contentContainerStyle={{ gap: 4 }}>
+          {batchRenameRows.map((row) => <Text key={row.video.id} style={{ color: row.canRename ? "#fff" : C.tertiary, fontSize: 12, lineHeight: 18 }}>{row.previewName}</Text>)}
+        </ScrollView>
+        {batchRenameSkippedCount ? <Text style={{ color: C.tertiary, fontSize: 11, marginTop: 7 }}>{batchRenameSkippedCount} video{batchRenameSkippedCount === 1 ? "" : "s"} can&apos;t be renamed here and will be skipped</Text> : null}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginTop: 14 }}>
+          <TextInput value={batchRenameName} onChangeText={(value) => { setBatchRenameName(value); setBatchRenameError(""); }} placeholder="Name" placeholderTextColor={C.tertiary} autoCapitalize="none" autoCorrect={false} style={[styles.registryInput, { flex: 1, minWidth: 0 }]} />
+          <Text style={{ color: C.secondary, fontSize: 16 }}>.</Text>
+          <TextInput value={batchRenameExtension} onChangeText={(value) => { setBatchRenameExtension(value); setBatchRenameError(""); }} placeholder="ext" placeholderTextColor={C.tertiary} autoCapitalize="none" autoCorrect={false} style={[styles.registryInput, { width: 76, paddingHorizontal: 8 }]} onSubmitEditing={() => { void submitBatchRename(); }} returnKeyType="done" />
+        </View>
+        {batchRenameShowExtensionHint ? <Text style={{ color: C.tertiary, fontSize: 11, marginTop: 8 }}>This extension isn&apos;t in your video extensions, so the files may disappear from the library.</Text> : null}
+        {batchRenameError ? <Text style={{ color: C.red, fontSize: 13, marginTop: 8 }}>{batchRenameError}</Text> : null}
+        <View style={{ flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 24, marginTop: 22 }}>
+          <Pressable disabled={batchRenameBusy} onPress={closeBatchRenameDialog}><Text style={{ color: C.blue, fontSize: 13, fontWeight: "700", letterSpacing: 0.4, opacity: batchRenameBusy ? 0.45 : 1 }}>CANCEL</Text></Pressable>
+          <Pressable disabled={batchRenameBusy || (!batchRenameNameValue && !batchRenameExtensionInputValue)} onPress={() => { void submitBatchRename(); }}><Text style={{ color: C.blue, fontSize: 13, fontWeight: "700", letterSpacing: 0.4, opacity: batchRenameBusy || (!batchRenameNameValue && !batchRenameExtensionInputValue) ? 0.45 : 1 }}>RENAME</Text></Pressable>
         </View>
       </View></View>
     </Modal>
@@ -2454,7 +2626,7 @@ export default function HomeScreen() {
         </Modal>
       </SafeAreaView>
     </Modal>
-    {selectedVideo ? <PlayerModal key={selectedVideo.id} video={selectedVideo} resumeAt={data.progress[selectedVideo.id] ?? 0} playlist={playerPlaylist} onClose={() => { void ScreenOrientation.unlockAsync().catch(() => {}); setSelectedVideo(null); }} onSelect={selectPlayerVideo} onProgress={persistProgress} onPlaybackStarted={markPlayed} onTapDiagnostic={setLastPlayerTap} /> : null}
+    {selectedVideo ? <PlayerModal key={selectedVideo.id} video={selectedVideo} resumeAt={data.progress[selectedVideo.id] ?? 0} playlist={playerPlaylist} playerLoop={playerLoop} setPlayerLoop={setPlayerLoop} playerShuffle={playerShuffle} setPlayerShuffle={setPlayerShuffle} onClose={() => { void ScreenOrientation.unlockAsync().catch(() => {}); setSelectedVideo(null); }} onSelect={selectPlayerVideo} onProgress={persistProgress} onPlaybackStarted={markPlayed} onTapDiagnostic={setLastPlayerTap} /> : null}
   </SafeAreaView>;
 }
 
@@ -2484,7 +2656,7 @@ const styles = StyleSheet.create({
   advancedBox: { backgroundColor: C.surface, borderRadius: 13, paddingHorizontal: 12, borderWidth: 1, borderColor: C.line }, toggleRow: { minHeight: 57, flexDirection: "row", alignItems: "center", justifyContent: "space-between", borderBottomWidth: StyleSheet.hairlineWidth, borderColor: C.line, paddingVertical: 9 }, switch: { width: 37, height: 21, borderRadius: 12, backgroundColor: "#333840", padding: 3, justifyContent: "center" }, switchOn: { backgroundColor: C.blue }, knob: { width: 15, height: 15, borderRadius: 8, backgroundColor: "#fff" }, knobOn: { alignSelf: "flex-end" }, capabilityNote: { color: C.tertiary, fontSize: 10, lineHeight: 15, paddingVertical: 9 },
   modalActions: { paddingHorizontal: 18, paddingVertical: 12, paddingBottom: 14, borderTopWidth: StyleSheet.hairlineWidth, borderColor: C.line, flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 10 }, cancelButton: { minHeight: 46, paddingHorizontal: 18, justifyContent: "center" }, cancelText: { color: C.secondary, fontSize: 13, fontWeight: "600" },
   playerHeader: { minHeight: 58, flexDirection: "row", alignItems: "center", paddingHorizontal: 10, gap: 8 }, playerInfo: { paddingHorizontal: 20, paddingTop: 22, gap: 7 }, playerMeta: { color: C.secondary, fontSize: 12 }, offlineNote: { color: C.secondary, fontSize: 11, marginTop: 12 }, playerActions: { flexDirection: "row", justifyContent: "center", gap: 32, marginTop: 26 }, skipButton: { width: 78, height: 62, alignItems: "center", justifyContent: "center", gap: 3 }, skipLabel: { color: C.secondary, fontSize: 9 },
-  playerScreen: { flex: 1, backgroundColor: "#000", justifyContent: "center" }, sectionLabel: { height: 20, paddingHorizontal: 18, justifyContent: "center" }, sectionLabelText: { color: C.blue, fontSize: 10, fontWeight: "700", textTransform: "uppercase" }, pathBar: { position: "absolute", bottom: 68, left: 0, right: 0, height: 26, paddingHorizontal: 16, backgroundColor: C.background, flexDirection: "row", alignItems: "center", gap: 7, borderTopWidth: StyleSheet.hairlineWidth, borderColor: C.line }, pathText: { color: C.secondary, flex: 1, fontSize: 10 }, unlockButton: { position: "absolute", width: 44, height: 44, zIndex: 5, alignItems: "center", justifyContent: "center" }, videoViewport: { width: "100%", height: "100%", backgroundColor: "#000", alignItems: "center", justifyContent: "center" }, videoView: { width: "100%", height: "100%" }, playerControls: { ...StyleSheet.absoluteFill, justifyContent: "space-between" }, playerError: { position: "absolute", left: 18, right: 18, top: "36%", padding: 15, borderRadius: 13, backgroundColor: "rgba(35, 18, 20, 0.96)", borderWidth: 1, borderColor: C.red }, playerErrorTitle: { color: "#fff", fontSize: 15, fontWeight: "700", marginBottom: 7 }, playerErrorCopy: { color: "#f3dfe1", fontSize: 11, lineHeight: 16, marginTop: 3 }, playerTop: { width: "100%", paddingHorizontal: 8, paddingBottom: 8, gap: 12 }, playerTitleRow: { width: "100%", minHeight: 44, flexDirection: "row", alignItems: "center", gap: 8 }, topActions: { width: "100%", minHeight: 44, flexGrow: 0 }, topActionsContent: { flexDirection: "row", alignItems: "center", gap: 10, paddingRight: 8 }, playerActionButton: { width: 44, height: 44, alignItems: "center", justifyContent: "center", position: "relative", overflow: "visible" }, playerActionCircle: { width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: "#1c1c1e" }, playerActionInactive: { opacity: 0.42 }, abActionGlyph: { alignItems: "center", justifyContent: "center" }, abActionText: { color: "#fff", fontSize: 17, lineHeight: 17, fontWeight: "700" }, speedActionText: { color: "#fff", fontSize: 22, fontWeight: "700" }, longPressTip: { position: "absolute", left: 0, top: 66, zIndex: 50, paddingHorizontal: 15, paddingVertical: 10, borderRadius: 8, backgroundColor: "#eef3e8", elevation: 8 }, longPressTipText: { color: "#202124", fontSize: 14, fontWeight: "500" }, playerTitle: { flex: 1, minWidth: 0, color: "#fff", fontSize: 14, fontWeight: "600" }, quickActions: { alignItems: "center", gap: 18, paddingHorizontal: 18, paddingVertical: 10 }, quickAction: { alignItems: "center", width: 66, gap: 5 }, actionCircle: { width: 42, height: 42, borderRadius: 21, backgroundColor: "rgba(40,40,44,0.92)", alignItems: "center", justifyContent: "center" }, actionActive: { backgroundColor: C.blue }, actionGlyph: { color: "#fff", fontSize: 12, fontWeight: "700" }, actionLabel: { color: "#fff", fontSize: 9 }, playerBottom: { width: "100%", paddingHorizontal: 12, paddingBottom: 18, gap: 12 }, seekRow: { width: "100%", flexDirection: "row", alignItems: "center", gap: 18 }, seekTime: { color: "#fff", fontSize: 16, minWidth: 54, textAlign: "center", fontVariant: ["tabular-nums"] }, transportRow: { width: "100%", flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 8 }, transportLeft: { justifyContent: "center", alignItems: "flex-start" }, transportCenter: { flex: 1, flexDirection: "row", alignItems: "center", gap: 4, justifyContent: "center" }, transportRight: { flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 10 }, transportButton: { width: 32, height: 44, alignItems: "center", justifyContent: "center" }, zoomGlyphFrame: { width: 30, height: 24, borderRadius: 4, borderWidth: 2, borderColor: "#fff", alignItems: "center", justifyContent: "center" }, thumbImage: { ...StyleSheet.absoluteFill, width: "100%", height: "100%", resizeMode: "cover" }, progressTrack: { position: "absolute", bottom: 0, left: 0, right: 0, height: 3, backgroundColor: "rgba(255,255,255,0.35)" }, progressValue: { height: "100%", backgroundColor: C.blue }, selectedItem: { backgroundColor: "#131f31" }, finishedBadge: { position: "absolute", top: 6, left: 6, backgroundColor: C.blue, borderRadius: 5, paddingHorizontal: 5, paddingVertical: 3 }, newBadge: { position: "absolute", top: 6, left: 6, zIndex: 2, elevation: 2, backgroundColor: C.red, borderRadius: 6, paddingHorizontal: 8, paddingVertical: 3 }, newBadgeText: { color: "#fff", fontSize: 8, fontWeight: "800" }, newBadgeTextLarge: { color: "#fff", fontSize: 12, fontWeight: "800" }, playButton: { width: 54, height: 54, borderRadius: 28, backgroundColor: C.blue, alignItems: "center", justifyContent: "center" }, loopOne: { position: "absolute", color: "#fff", fontSize: 10, fontWeight: "700", right: 0, top: 0 }, loopActionGlyph: { width: 34, height: 34, position: "relative", alignItems: "center", justifyContent: "center" }, playerHint: { position: "absolute", alignSelf: "center", top: "48%", backgroundColor: "rgba(0,0,0,0.75)", paddingHorizontal: 14, paddingVertical: 8, borderRadius: 18 }, playerHintText: { color: "#fff", fontSize: 12 }, abPanel: { position: "absolute", zIndex: 20, right: 16, bottom: 115, width: 245, padding: 13, borderRadius: 14, backgroundColor: "rgba(25,25,27,0.97)" }, zoomPanel: { position: "absolute", zIndex: 21, right: 16, bottom: 115, width: 245, padding: 13, borderRadius: 14, backgroundColor: "rgba(25,25,27,0.97)" }, zoomChoices: { flexDirection: "row", justifyContent: "space-between", gap: 6, marginTop: 12 }, zoomChoice: { flex: 1, paddingVertical: 9, alignItems: "center", borderRadius: 8, backgroundColor: C.raised }, abHeader: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" }, abTitle: { color: "#fff", fontWeight: "700" }, abButtons: { flexDirection: "row", alignItems: "center", justifyContent: "space-around", marginTop: 12 }, abButton: { paddingVertical: 9, paddingHorizontal: 14, borderRadius: 9, backgroundColor: C.raised }, abText: { color: "#fff", fontSize: 12, fontWeight: "600" }, speedLayer: { ...StyleSheet.absoluteFill, zIndex: 30, justifyContent: "center", alignItems: "center", backgroundColor: "rgba(0,0,0,0.48)", paddingHorizontal: 28 }, speedPanel: { padding: 19, borderRadius: 18, backgroundColor: "#202024", gap: 12 }, speedTitle: { color: "#fff", fontSize: 16, fontWeight: "700" }, speedValue: { color: C.blue, fontSize: 22, fontWeight: "700", textAlign: "center" }, speedChips: { flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: 7 }, speedChip: { paddingHorizontal: 10, paddingVertical: 7, borderRadius: 8, backgroundColor: C.chip }, speedChipOn: { backgroundColor: C.blue }, speedChipText: { color: "#fff", fontSize: 11 }, resetSpeed: { color: C.blue, textAlign: "center", fontWeight: "600", paddingVertical: 4 },
+  playerScreen: { flex: 1, backgroundColor: "#000", justifyContent: "center" }, sectionLabel: { height: 20, paddingHorizontal: 18, justifyContent: "center" }, sectionLabelText: { color: C.blue, fontSize: 10, fontWeight: "700", textTransform: "uppercase" }, pathBar: { position: "absolute", bottom: 68, left: 0, right: 0, height: 26, paddingHorizontal: 16, backgroundColor: C.background, flexDirection: "row", alignItems: "center", gap: 7, borderTopWidth: StyleSheet.hairlineWidth, borderColor: C.line }, pathText: { color: C.secondary, flex: 1, fontSize: 10 }, unlockButton: { position: "absolute", width: 44, height: 44, zIndex: 5, alignItems: "center", justifyContent: "center" }, videoViewport: { width: "100%", height: "100%", backgroundColor: "#000", alignItems: "center", justifyContent: "center" }, videoView: { width: "100%", height: "100%" }, playerControls: { ...StyleSheet.absoluteFill, justifyContent: "space-between" }, playerError: { position: "absolute", left: 18, right: 18, top: "36%", padding: 15, borderRadius: 13, backgroundColor: "rgba(35, 18, 20, 0.96)", borderWidth: 1, borderColor: C.red }, playerErrorTitle: { color: "#fff", fontSize: 15, fontWeight: "700", marginBottom: 7 }, playerErrorCopy: { color: "#f3dfe1", fontSize: 11, lineHeight: 16, marginTop: 3 }, playerTop: { width: "100%", paddingHorizontal: 8, paddingBottom: 8, gap: 12 }, playerTitleRow: { width: "100%", minHeight: 44, flexDirection: "row", alignItems: "center", gap: 8 }, topActions: { width: "100%", minHeight: 44, flexGrow: 0 }, topActionsContent: { flexDirection: "row", alignItems: "center", gap: 10, paddingRight: 8 }, playerActionButton: { width: 44, height: 44, alignItems: "center", justifyContent: "center", position: "relative", overflow: "visible" }, playerActionCircle: { width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: "#1c1c1e" }, playerActionInactive: { opacity: 0.42 }, abActionGlyph: { alignItems: "center", justifyContent: "center" }, abActionText: { color: "#fff", fontSize: 17, lineHeight: 17, fontWeight: "700" }, speedActionText: { color: "#fff", fontSize: 22, fontWeight: "700" }, longPressTip: { position: "absolute", left: 0, top: 66, zIndex: 50, paddingHorizontal: 15, paddingVertical: 10, borderRadius: 8, backgroundColor: "#eef3e8", elevation: 8 }, longPressTipText: { color: "#202124", fontSize: 14, fontWeight: "500" }, playerTitle: { flex: 1, minWidth: 0, color: "#fff", fontSize: 14, fontWeight: "600" }, quickActions: { alignItems: "center", gap: 18, paddingHorizontal: 18, paddingVertical: 10 }, quickAction: { alignItems: "center", width: 66, gap: 5 }, actionCircle: { width: 42, height: 42, borderRadius: 21, backgroundColor: "rgba(40,40,44,0.92)", alignItems: "center", justifyContent: "center" }, actionActive: { backgroundColor: C.blue }, actionGlyph: { color: "#fff", fontSize: 12, fontWeight: "700" }, actionLabel: { color: "#fff", fontSize: 9 }, playerBottom: { width: "100%", paddingHorizontal: 12, paddingBottom: 18, gap: 12 }, seekRow: { width: "100%", flexDirection: "row", alignItems: "center", gap: 18 }, seekTime: { color: "#fff", fontSize: 16, minWidth: 54, textAlign: "center", fontVariant: ["tabular-nums"] }, transportRow: { width: "100%", flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 8 }, transportLeft: { justifyContent: "center", alignItems: "flex-start" }, transportCenter: { flex: 1, flexDirection: "row", alignItems: "center", gap: 4, justifyContent: "center" }, transportRight: { flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 10 }, transportButton: { width: 32, height: 44, alignItems: "center", justifyContent: "center" }, zoomGlyphFrame: { width: 30, height: 24, borderRadius: 4, borderWidth: 2, borderColor: "#fff", alignItems: "center", justifyContent: "center" }, thumbImage: { ...StyleSheet.absoluteFill, width: "100%", height: "100%", resizeMode: "cover" }, progressTrack: { position: "absolute", bottom: 0, left: 0, right: 0, height: 3, backgroundColor: "rgba(255,255,255,0.35)" }, progressValue: { height: "100%", backgroundColor: C.blue }, selectedItem: { backgroundColor: "#131f31" }, finishedBadge: { position: "absolute", top: 6, left: 6, backgroundColor: C.blue, borderRadius: 5, paddingHorizontal: 5, paddingVertical: 3 }, newBadge: { position: "absolute", top: 3, left: 3, zIndex: 2, elevation: 2, backgroundColor: C.red, borderRadius: 5, paddingHorizontal: 6, paddingVertical: 2 }, newBadgeText: { color: "#fff", fontSize: 8, fontWeight: "800" }, newBadgeTextLarge: { color: "#fff", fontSize: 11, fontWeight: "800" }, playButton: { width: 54, height: 54, borderRadius: 28, backgroundColor: C.blue, alignItems: "center", justifyContent: "center" }, loopOne: { position: "absolute", color: "#fff", fontSize: 10, fontWeight: "700", right: 0, top: 0 }, loopActionGlyph: { width: 34, height: 34, position: "relative", alignItems: "center", justifyContent: "center" }, playerHint: { position: "absolute", alignSelf: "center", top: "48%", backgroundColor: "rgba(0,0,0,0.75)", paddingHorizontal: 14, paddingVertical: 8, borderRadius: 18 }, playerHintText: { color: "#fff", fontSize: 12 }, abPanel: { position: "absolute", zIndex: 20, right: 16, bottom: 115, width: 245, padding: 13, borderRadius: 14, backgroundColor: "rgba(25,25,27,0.97)" }, zoomPanel: { position: "absolute", zIndex: 21, right: 16, bottom: 115, width: 245, padding: 13, borderRadius: 14, backgroundColor: "rgba(25,25,27,0.97)" }, zoomChoices: { flexDirection: "row", justifyContent: "space-between", gap: 6, marginTop: 12 }, zoomChoice: { flex: 1, paddingVertical: 9, alignItems: "center", borderRadius: 8, backgroundColor: C.raised }, abHeader: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" }, abTitle: { color: "#fff", fontWeight: "700" }, abButtons: { flexDirection: "row", alignItems: "center", justifyContent: "space-around", marginTop: 12 }, abButton: { paddingVertical: 9, paddingHorizontal: 14, borderRadius: 9, backgroundColor: C.raised }, abText: { color: "#fff", fontSize: 12, fontWeight: "600" }, speedLayer: { ...StyleSheet.absoluteFill, zIndex: 30, justifyContent: "center", alignItems: "center", backgroundColor: "rgba(0,0,0,0.48)", paddingHorizontal: 28 }, speedPanel: { padding: 19, borderRadius: 18, backgroundColor: "#202024", gap: 12 }, speedTitle: { color: "#fff", fontSize: 16, fontWeight: "700" }, speedValue: { color: C.blue, fontSize: 22, fontWeight: "700", textAlign: "center" }, speedChips: { flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: 7 }, speedChip: { paddingHorizontal: 10, paddingVertical: 7, borderRadius: 8, backgroundColor: C.chip }, speedChipOn: { backgroundColor: C.blue }, speedChipText: { color: "#fff", fontSize: 11 }, resetSpeed: { color: C.blue, textAlign: "center", fontWeight: "600", paddingVertical: 4 },
   extensionInputRow: { flexDirection: "row", gap: 8, marginTop: 5, marginBottom: 8 }, textInput: { minHeight: 46, flex: 1, borderRadius: 11, backgroundColor: C.surface, borderWidth: 1, borderColor: C.line, color: C.text, paddingHorizontal: 12, fontSize: 13 }, addButton: { paddingHorizontal: 14, borderRadius: 11, backgroundColor: C.blue, flexDirection: "row", alignItems: "center", gap: 4 }, addButtonText: { color: "#fff", fontWeight: "700", fontSize: 12 }, extensionChips: { flexDirection: "row", flexWrap: "wrap", gap: 7, marginBottom: 18 }, extensionChip: { flexDirection: "row", alignItems: "center", gap: 5, paddingVertical: 7, paddingHorizontal: 9, borderRadius: 10, backgroundColor: C.surface, borderWidth: 1, borderColor: C.line }, extensionText: { color: C.text, fontSize: 11, fontWeight: "600" }, settingsSectionHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 3 },
   viewBackdrop: { flex: 1, backgroundColor: "rgba(0,0,0,0.68)", justifyContent: "center", alignItems: "center", padding: 18 },
   viewCard: { width: "100%", maxWidth: 560, maxHeight: "92%", backgroundColor: "#2A2A2C", borderRadius: 22, overflow: "hidden" },
