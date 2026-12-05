@@ -65,6 +65,78 @@ export function findLastPlayedUnfinishedVideoId(
   return latestId;
 }
 
+export type VideoHistoryMove = { sourceId: string; destinationId: string; alternateSourceIds?: string[]; repointLastPlayedByFolder?: boolean };
+
+export function moveVideoHistoryEntries(data: LocalLibraryData, moves: readonly VideoHistoryMove[]): LocalLibraryData {
+  const progress = { ...data.progress };
+  const playedAt = { ...data.playedAt };
+  const marks = { ...data.marks };
+  const autoNewIds = new Set(data.autoNewIds);
+  let lastPlayedByFolder = { ...data.lastPlayedByFolder };
+
+  for (const { sourceId, destinationId, alternateSourceIds = [], repointLastPlayedByFolder = false } of moves) {
+    if (!sourceId || !destinationId || sourceId === destinationId) continue;
+
+    const sourceIds = Array.from(new Set([sourceId, ...alternateSourceIds].filter((id) => id && id !== destinationId)));
+    const firstSourceValue = <T,>(values: Record<string, T>): { found: boolean; value?: T } => {
+      for (const id of sourceIds) {
+        if (Object.prototype.hasOwnProperty.call(values, id)) return { found: true, value: values[id] };
+      }
+      return { found: false };
+    };
+
+    const sourceProgress = firstSourceValue(progress);
+    const sourcePlayedAt = firstSourceValue(playedAt);
+    const sourceMark = firstSourceValue(marks);
+    const wasAutomaticallyNew = sourceIds.some((id) => autoNewIds.has(id));
+
+    delete progress[destinationId];
+    delete playedAt[destinationId];
+    delete marks[destinationId];
+    for (const id of sourceIds) {
+      delete progress[id];
+      delete playedAt[id];
+      delete marks[id];
+    }
+    if (sourceProgress.found && sourceProgress.value !== undefined) progress[destinationId] = sourceProgress.value;
+    if (sourcePlayedAt.found && sourcePlayedAt.value !== undefined) playedAt[destinationId] = sourcePlayedAt.value;
+    if (sourceMark.found && sourceMark.value !== undefined) marks[destinationId] = sourceMark.value;
+
+    autoNewIds.delete(destinationId);
+    for (const id of sourceIds) autoNewIds.delete(id);
+    if (wasAutomaticallyNew) autoNewIds.add(destinationId);
+
+    lastPlayedByFolder = Object.fromEntries(Object.entries(lastPlayedByFolder).flatMap(([folderId, videoId]) => {
+      if (videoId === destinationId) return [];
+      if (!sourceIds.includes(videoId)) return [[folderId, videoId]];
+      return repointLastPlayedByFolder ? [[folderId, destinationId]] : [];
+    }));
+  }
+
+  return { ...data, progress, playedAt, marks, autoNewIds: Array.from(autoNewIds), lastPlayedByFolder };
+}
+
+export function removeVideoHistoryEntries(data: LocalLibraryData, videoIds: readonly string[]): LocalLibraryData {
+  const removedIds = new Set(videoIds);
+  if (removedIds.size === 0) return data;
+  const progress = { ...data.progress };
+  const playedAt = { ...data.playedAt };
+  const marks = { ...data.marks };
+  for (const videoId of removedIds) {
+    delete progress[videoId];
+    delete playedAt[videoId];
+    delete marks[videoId];
+  }
+  return {
+    ...data,
+    progress,
+    playedAt,
+    marks,
+    autoNewIds: data.autoNewIds.filter((videoId) => !removedIds.has(videoId)),
+    lastPlayedByFolder: Object.fromEntries(Object.entries(data.lastPlayedByFolder).filter(([, videoId]) => !removedIds.has(videoId))),
+  };
+}
+
 export const DEFAULT_SETTINGS: LibrarySettings = {
   mode: "all",
   layout: "list",

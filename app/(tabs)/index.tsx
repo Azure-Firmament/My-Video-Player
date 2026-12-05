@@ -60,7 +60,9 @@ import {
   isNewVideo,
   isPlayHistoryVideoFinished,
   loadLocalData,
+  moveVideoHistoryEntries,
   normalizeSettings,
+  removeVideoHistoryEntries,
   saveLocalData,
   type LibrarySettings,
   type LocalLibraryData,
@@ -68,7 +70,8 @@ import {
 } from "@/lib/library-settings";
 import { loadCachedLibrary, saveCachedLibrary, type GrantedFolder } from "@/lib/media-cache";
 import { scanAllFilesStorage } from "@/lib/all-files-scan";
-import { captureVideoFrame, configureLegacyPictureInPicture, getAllFilesStorageRoots, isAllFilesAccessGranted, openAllFilesAccessSettings } from "@/modules/all-files-access";
+import { addTransferProgressListener, cancelTransfer, captureVideoFrame, checkConflicts, configureLegacyPictureInPicture, deleteEntries, getAllFilesStorageRoots, isAllFilesAccessGranted, openAllFilesAccessSettings, renameEntry, transferEntries, type TransferConflictPolicy, type TransferMode, type TransferProgressEvent } from "@/modules/all-files-access";
+import DestinationBrowser from "@/components/DestinationBrowser";
 
 const ACTION_TIP_AUTO_HIDE_MS = 1000;
 const ACTION_TIP_MIN_AFTER_RELEASE_MS = 500;
@@ -87,6 +90,14 @@ type PlayerTapDiagnostic = {
   handlerRan: boolean;
   handler: string;
 };
+type TransferConflictState = {
+  mode: TransferMode;
+  sources: string[];
+  destinationPath: string;
+  unsupportedCount: number;
+  conflictCount: number;
+};
+type TransferProgressState = TransferProgressEvent & { mode: TransferMode; unsupportedCount: number };
 
 type SideTap = { side: "left" | "right"; controlsBefore: boolean; startPosition: number };
 type SideSeekSequence = { side: "left" | "right"; controlsBefore: boolean; basePosition: number; targetPosition: number; seeks: number };
@@ -408,6 +419,17 @@ function displayName(fileName: string): string {
   if (fileName.startsWith(".")) return fileName;
   const match = fileName.match(/^(.+)\.([A-Za-z0-9]{1,6})$/);
   return match?.[1] ? match[1] : fileName;
+}
+function fileNameWithoutFinalExtension(fileName: string): string {
+  const dot = fileName.lastIndexOf(".");
+  return dot > 0 && dot < fileName.length - 1 ? fileName.slice(0, dot) : fileName;
+}
+function formatTransferSize(bytes: number): string {
+  const safeBytes = Number.isFinite(bytes) ? Math.max(0, bytes) : 0;
+  return safeBytes >= 1_000_000_000 ? `${(safeBytes / 1_000_000_000).toFixed(1)} GB` : `${(safeBytes / 1_000_000).toFixed(1)} MB`;
+}
+function transferFileUri(path: string): string {
+  return `file://${path.split("/").map((part) => encodeURIComponent(part)).join("/")}`;
 }
 function screenshotBaseName(fileName: string): string {
   const finalDot = fileName.lastIndexOf(".");
@@ -1284,6 +1306,7 @@ export default function HomeScreen() {
   const [loaded, setLoaded] = useState(false);
   const [videos, setVideos] = useState<PlayerVideo[]>([]);
   const [metadataByVideoId, setMetadataByVideoId] = useState<Record<string, VideoMetadata>>({});
+  const metadataByVideoIdRef = useRef<Record<string, VideoMetadata>>({});
   const [folders, setFolders] = useState<VideoFolder[]>([]);
   const [scanned, setScanned] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -1302,6 +1325,18 @@ export default function HomeScreen() {
   const extensionBaseRef = useRef<string[]>([]);
   const [selectedVideo, setSelectedVideo] = useState<PlayerVideo | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [renameRequest, setRenameRequest] = useState<{ sourcePath: string; originalName: string; extension: string } | null>(null);
+  const [renameValue, setRenameValue] = useState("");
+  const [renameError, setRenameError] = useState("");
+  const [renameBusy, setRenameBusy] = useState(false);
+  const [deleteTargets, setDeleteTargets] = useState<PlayerVideo[]>([]);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const deleteActiveRef = useRef(false);
+  const [destinationRequest, setDestinationRequest] = useState<{ mode: "move" | "copy"; selectedCount: number; selectedParentDirs: string[] } | null>(null);
+  const [transferConflict, setTransferConflict] = useState<TransferConflictState | null>(null);
+  const [transferProgress, setTransferProgress] = useState<TransferProgressState | null>(null);
+  const [transferCancelPending, setTransferCancelPending] = useState(false);
+  const transferActiveRef = useRef(false);
   const [currentFolder, setCurrentFolder] = useState<string | null>(null);
   const [browsePath, setBrowsePath] = useState<string | null>(null);
   const [autoEnteredSingleRoot, setAutoEnteredSingleRoot] = useState(false);
@@ -1383,11 +1418,12 @@ export default function HomeScreen() {
     });
   }, []);
   const receiveVideoMetadata = useCallback((videoId: string, metadata: VideoMetadata) => {
-    setMetadataByVideoId((current) => {
-      const old = current[videoId];
-      if (old && old.duration === metadata.duration && old.width === metadata.width && old.height === metadata.height && old.frameRate === metadata.frameRate && old.thumbnailUri === metadata.thumbnailUri) return current;
-      return { ...current, [videoId]: metadata };
-    });
+    const current = metadataByVideoIdRef.current;
+    const old = current[videoId];
+    if (old && old.duration === metadata.duration && old.width === metadata.width && old.height === metadata.height && old.frameRate === metadata.frameRate && old.thumbnailUri === metadata.thumbnailUri) return;
+    const next = { ...current, [videoId]: metadata };
+    metadataByVideoIdRef.current = next;
+    setMetadataByVideoId(next);
   }, []);
 
   const scan = useCallback(async (requestPermission = true, startNotice?: string) => {
@@ -1817,57 +1853,376 @@ export default function HomeScreen() {
     setSelectedIds([]);
   };
   const selectedVideos = () => videos.filter((video) => selectedIds.includes(video.id));
-  const refreshAfterOperation = (removedIds: Set<string>) => {
-    const nextVideos = videosRef.current.filter((video) => !removedIds.has(video.id));
-    const nextFolders = foldersRef.current
-      .map((folder) => ({ ...folder, videos: folder.videos.filter((item) => !removedIds.has(item.id)) }))
-      .filter((folder) => folder.videos.length);
-    commitLibrary(nextVideos, nextFolders);
-    setSelectedIds([]);
-  };
-  const transferSelected = async (operation: "move" | "copy") => {
+  const openDestinationBrowser = (mode: "move" | "copy") => {
     const selected = selectedVideos();
-    if (!selected.length || Platform.OS !== "android") return;
-    if (selected.some((video) => video.id !== video.uri)) {
-      Alert.alert(`${operation === "move" ? "Move" : "Copy"} unavailable`, "This selection includes Android-indexed videos. To use SAF file operations, scan the source folder with Choose a storage folder first.");
+    const selectedParentDirs = selected.flatMap((video) => {
+      const path = realVideoPath(video);
+      if (!path) return [];
+      const normalized = path.replace(/\\+$/, "");
+      const separator = normalized.lastIndexOf("/");
+      return separator < 0 ? [] : [normalized.slice(0, separator) || "/"];
+    });
+    setDestinationRequest({ mode, selectedCount: selected.length, selectedParentDirs });
+  };
+  const carryLibraryEntryChanges = async (completed: { source: string; destination: string }[], repointLastPlayedByFolder = false) => {
+    let nextVideos = [...videosRef.current];
+    let nextFolders = foldersRef.current.map((folder) => ({ ...folder, videos: [...folder.videos] }));
+    const historyMoves: { sourceId: string; destinationId: string; alternateSourceIds?: string[]; repointLastPlayedByFolder?: boolean }[] = [];
+    const nextMetadata = { ...metadataByVideoIdRef.current };
+    const pathKey = (video: PlayerVideo) => {
+      const path = realVideoPath(video) ?? (video.id.startsWith("/") ? video.id : undefined);
+      return path ? canonicalFolderKey(path) : undefined;
+    };
+
+    for (const item of completed) {
+      const sourceId = canonicalFolderKey(item.source);
+      const destinationId = canonicalFolderKey(item.destination);
+      if (!sourceId || !destinationId || sourceId === destinationId) continue;
+
+      const allCurrentVideos = [...nextVideos, ...nextFolders.flatMap((folder) => folder.videos)];
+      const sourceVideo = allCurrentVideos.find((video) => pathKey(video) === sourceId);
+      const obsoleteVideos = allCurrentVideos.filter((video) => pathKey(video) === sourceId || pathKey(video) === destinationId);
+      const alternateSourceIds = sourceVideo && sourceVideo.id !== sourceId ? [sourceVideo.id] : undefined;
+      historyMoves.push({ sourceId, destinationId, alternateSourceIds, repointLastPlayedByFolder });
+      for (const obsolete of obsoleteVideos) delete nextMetadata[obsolete.id];
+
+      nextVideos = nextVideos.filter((video) => pathKey(video) !== sourceId && pathKey(video) !== destinationId);
+      nextFolders = nextFolders
+        .map((folder) => ({ ...folder, videos: folder.videos.filter((video) => pathKey(video) !== sourceId && pathKey(video) !== destinationId) }))
+        .filter((folder) => folder.videos.length > 0);
+
+      if (!sourceVideo) continue;
+      const sourceMetadata = metadataByVideoIdRef.current[sourceVideo.id];
+      const lastSlash = destinationId.lastIndexOf("/");
+      const parentPath = lastSlash > 0 ? destinationId.slice(0, lastSlash) : "/";
+      const filename = destinationId.slice(lastSlash + 1);
+      const movedVideo: PlayerVideo = {
+        ...sourceVideo,
+        ...(sourceMetadata ?? {}),
+        id: destinationId,
+        filename,
+        uri: transferFileUri(destinationId),
+        albumId: parentPath,
+        folderPath: parentPath,
+      };
+      nextVideos.push(movedVideo);
+      if (sourceMetadata) nextMetadata[destinationId] = sourceMetadata;
+
+      const folderIndex = nextFolders.findIndex((folder) => folderEntryKey(folder) === parentPath);
+      if (folderIndex >= 0) {
+        const currentFolder = nextFolders[folderIndex];
+        nextFolders[folderIndex] = { ...currentFolder, videos: [...currentFolder.videos, movedVideo] };
+      } else {
+        nextFolders.push({
+          id: parentPath,
+          title: parentPath.split("/").pop() || "Storage",
+          path: parentPath,
+          storageLabel: parentPath === "/storage/emulated/0" ? "Internal storage" : undefined,
+          videos: [movedVideo],
+        });
+      }
+    }
+
+    if (!historyMoves.length) return;
+    const nextData = moveVideoHistoryEntries(data, historyMoves);
+    const canonicalVideos = nextVideos.map((video) => ({ ...video, folderPath: video.folderPath ? canonicalFolderKey(video.folderPath) : undefined }));
+    const canonicalFolders = normalizeFolders(nextFolders.map((folder) => ({
+      ...folder,
+      videos: folder.videos.map((video) => ({ ...video, folderPath: video.folderPath ? canonicalFolderKey(video.folderPath) : undefined })),
+    })));
+    await Promise.all([
+      saveLocalData(nextData),
+      saveCachedLibrary(canonicalVideos, canonicalFolders, grantedFoldersRef.current, allFilesDirectoryMtimes.current, cacheScanProfile.current.extensions, cacheScanProfile.current.hiddenItemsIncluded),
+    ]);
+    videosRef.current = canonicalVideos;
+    foldersRef.current = canonicalFolders;
+    metadataByVideoIdRef.current = nextMetadata;
+    persistedLibraryExists.current = true;
+    setVideos(canonicalVideos);
+    setFolders(canonicalFolders);
+    setData(nextData);
+    setMetadataByVideoId(nextMetadata);
+  };
+  const executeNativeTransfer = async (task: TransferConflictState, conflictPolicy: TransferConflictPolicy) => {
+    const operationId = `transfer-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    setTransferCancelPending(false);
+    setTransferProgress({ operationId, mode: task.mode, unsupportedCount: task.unsupportedCount, currentName: "", fileIndex: 0, fileCount: task.sources.length, bytesDone: 0, bytesTotal: 0 });
+    let removeProgressListener = () => {};
+    try {
+      removeProgressListener = addTransferProgressListener((event) => {
+        if (event.operationId !== operationId) return;
+        setTransferProgress({ ...event, mode: task.mode, unsupportedCount: task.unsupportedCount });
+      });
+      const result = await transferEntries(operationId, task.sources, task.destinationPath, task.mode, conflictPolicy);
+      if (task.mode === "move" && result.done.length > 0) await carryLibraryEntryChanges(result.done);
+      const relevantFailures = result.failed.filter((failure) => !(result.cancelled && failure.error === "transfer_cancelled"));
+      let summary: string;
+      if (result.cancelled) {
+        summary = `Cancelled after ${result.done.length} ${result.done.length === 1 ? "video" : "videos"}`;
+      } else if (result.error) {
+        summary = result.error === "not_enough_space" ? "Not enough space on the destination" : result.error === "busy" ? "Another transfer is already running" : "Couldn't finish the transfer";
+        if (result.error !== "not_enough_space" && result.error !== "busy" && relevantFailures[0]?.error) summary += ` (${relevantFailures[0].error})`;
+      } else {
+        summary = `${task.mode === "move" ? "Moved" : "Copied"} ${result.done.length} ${result.done.length === 1 ? "video" : "videos"}`;
+        if (result.skipped.length) summary += `, ${result.skipped.length} skipped`;
+      }
+      if (result.cancelled && result.skipped.length) summary += `, ${result.skipped.length} skipped`;
+      if (relevantFailures.length) summary += `, ${relevantFailures.length} failed`;
+      if (!result.error && relevantFailures[0]?.error) summary += ` (${relevantFailures[0].error})`;
+      if (task.unsupportedCount) summary += `, ${task.unsupportedCount} not supported`;
+      setTransferProgress(null);
+      transferActiveRef.current = false;
+      setNotice(summary);
+      if (result.done.length > 0) {
+        setSelectedIds([]);
+        await scan(false, summary);
+        setNotice(summary);
+      }
+    } catch (error) {
+      setTransferProgress(null);
+      transferActiveRef.current = false;
+      setNotice(`Couldn't finish the transfer${error instanceof Error ? ` (${error.message})` : ""}`);
+    } finally {
+      removeProgressListener();
+      setTransferProgress(null);
+      setTransferCancelPending(false);
+      setTransferConflict(null);
+      transferActiveRef.current = false;
+    }
+  };
+  const beginDestinationTransfer = async (mode: TransferMode, destinationPath: string) => {
+    if (transferActiveRef.current) return;
+    const selected = selectedVideos();
+    const sources: string[] = [];
+    let unsupportedCount = 0;
+    for (const video of selected) {
+      const path = realVideoPath(video);
+      if (path && path.startsWith("/") && video.uri.startsWith("file://") && video.folderPath) sources.push(path);
+      else unsupportedCount += 1;
+    }
+    if (!sources.length) {
+      setNotice("These videos can't be moved or copied here");
       return;
     }
+    transferActiveRef.current = true;
+    const task: TransferConflictState = { mode, sources, destinationPath, unsupportedCount, conflictCount: 0 };
     try {
-      const access = FileSystem.StorageAccessFramework;
-      const destination = await access.requestDirectoryPermissionsAsync();
-      if (!destination.granted) return;
-      const before = await access.readDirectoryAsync(destination.directoryUri);
-      for (const video of selected) {
-        if (operation === "copy") await access.copyAsync({ from: video.uri, to: destination.directoryUri });
-        else await access.moveAsync({ from: video.uri, to: destination.directoryUri });
+      const conflicts = await checkConflicts(sources, destinationPath);
+      if (conflicts.length) {
+        setTransferConflict({ ...task, conflictCount: conflicts.length });
+        return;
       }
-      const after = await access.readDirectoryAsync(destination.directoryUri);
-      const nameOf = (uri: string) => { const tail = uri.split("/").pop() ?? ""; let decoded = tail; try { decoded = decodeURIComponent(tail); } catch {} return decoded.split(/[/:]/).pop()?.toLowerCase() ?? ""; };
-      const addedNames = new Set(after.filter((uri) => !before.includes(uri)).map(nameOf));
-      const missing = selected.filter((video) => !addedNames.has(video.filename.toLowerCase()));
-      if (missing.length) throw new Error(`The storage provider did not confirm ${missing.length} destination file${missing.length === 1 ? "" : "s"}. Check the target folder before retrying.`);
-      if (operation === "move") refreshAfterOperation(new Set(selected.map((item) => item.id)));
-      else setSelectedIds([]);
-      setNotice(`${operation === "move" ? "Moved" : "Copied"} ${selected.length} video${selected.length === 1 ? "" : "s"}.`);
-    } catch (error) { Alert.alert(`${operation === "move" ? "Move" : "Copy"} failed`, error instanceof Error ? error.message : "The selected storage provider did not allow this operation."); }
+      void executeNativeTransfer(task, "keepBoth");
+    } catch {
+      void executeNativeTransfer(task, "keepBoth");
+    }
   };
-  const deleteSelected = () => {
+  const resolveTransferConflict = (conflictPolicy: TransferConflictPolicy) => {
+    const task = transferConflict;
+    setTransferConflict(null);
+    if (task) void executeNativeTransfer(task, conflictPolicy);
+  };
+  const cancelTransferConflict = () => {
+    setTransferConflict(null);
+    transferActiveRef.current = false;
+  };
+  const openDeleteConfirmation = () => {
+    if (deleteActiveRef.current || transferActiveRef.current) return;
     const selected = selectedVideos();
-    if (!selected.length) return;
-    Alert.alert("Delete videos?", `Permanently delete ${selected.length} selected video${selected.length === 1 ? "" : "s"}? Android may ask you to confirm access.`, [
-      { text: "Cancel", style: "cancel" }, { text: "Delete", style: "destructive", onPress: () => { void (async () => {
-        const saf = selected.filter((video) => video.id === video.uri);
-        const media = selected.filter((video) => video.id !== video.uri);
-        try {
-          for (const item of saf) await FileSystem.StorageAccessFramework.deleteAsync(item.uri);
-          if (media.length) await MediaLibrary.deleteAssetsAsync(media.map((item) => item.id));
-          refreshAfterOperation(new Set(selected.map((item) => item.id)));
-          setNotice(`Deleted ${selected.length} video${selected.length === 1 ? "" : "s"}`);
-        } catch (error) { Alert.alert("Delete failed", error instanceof Error ? error.message : "Android or the storage provider did not allow deletion."); }
-      })(); } },
-    ]);
+    if (selected.length) setDeleteTargets(selected);
   };
-  const renameNotice = () => Alert.alert("Rename", "Android’s indexed-media API does not grant general rename access. For videos added through a SAF provider, rename them in the Files app, then rescan.");
+  const closeDeleteConfirmation = () => {
+    if (deleteBusy) return;
+    setDeleteTargets([]);
+  };
+  const performDelete = async () => {
+    if (!deleteTargets.length || deleteActiveRef.current || transferActiveRef.current) return;
+    deleteActiveRef.current = true;
+    setDeleteBusy(true);
+    const deletedIds = new Set<string>();
+    const deletedPaths = new Set<string>();
+    const failedIds = new Set<string>();
+    const nativePathForVideo = (video: PlayerVideo) => {
+      const path = realVideoPath(video);
+      return path && path.startsWith("/") && video.uri.startsWith("file://") && video.folderPath
+        ? canonicalFolderKey(path)
+        : undefined;
+    };
+    try {
+      const nativeItems = deleteTargets.filter((video) => nativePathForVideo(video) !== undefined);
+      const nativePaths = Array.from(new Set(nativeItems.map((video) => nativePathForVideo(video)!)));
+      if (nativePaths.length) {
+        try {
+          const result = await deleteEntries(nativePaths);
+          const removedPaths = new Set(result.deleted.map(canonicalFolderKey));
+          for (const video of nativeItems) {
+            const path = nativePathForVideo(video)!;
+            if (removedPaths.has(path)) { deletedIds.add(video.id); deletedPaths.add(path); }
+            else failedIds.add(video.id);
+          }
+        } catch {
+          for (const video of nativeItems) failedIds.add(video.id);
+        }
+      }
+
+      const fallbackItems = deleteTargets.filter((video) => nativePathForVideo(video) === undefined);
+      const safItems = fallbackItems.filter((video) => video.id === video.uri);
+      const mediaItems = fallbackItems.filter((video) => video.id !== video.uri);
+      for (const video of safItems) {
+        try {
+          await FileSystem.StorageAccessFramework.deleteAsync(video.uri);
+          deletedIds.add(video.id);
+          const path = realVideoPath(video);
+          if (path) deletedPaths.add(canonicalFolderKey(path));
+        } catch {
+          failedIds.add(video.id);
+        }
+      }
+      if (mediaItems.length) {
+        try {
+          const removed = await MediaLibrary.deleteAssetsAsync(mediaItems.map((video) => video.id));
+          for (const video of mediaItems) {
+            if (removed) {
+              deletedIds.add(video.id);
+              const path = realVideoPath(video);
+              if (path) deletedPaths.add(canonicalFolderKey(path));
+            } else failedIds.add(video.id);
+          }
+        } catch {
+          for (const video of mediaItems) failedIds.add(video.id);
+        }
+      }
+
+      const wasDeleted = (video: PlayerVideo) => {
+        if (deletedIds.has(video.id)) return true;
+        const path = realVideoPath(video);
+        return Boolean(path && deletedPaths.has(canonicalFolderKey(path)));
+      };
+      const successfulTargets = deleteTargets.filter(wasDeleted);
+      const failedSelectionIds = deleteTargets.filter((video) => failedIds.has(video.id) && !wasDeleted(video)).map((video) => video.id);
+      if (successfulTargets.length) {
+        const allCachedVideos = [
+          ...videosRef.current,
+          ...foldersRef.current.flatMap((folder) => folder.videos),
+          ...grantedFoldersRef.current.flatMap((grant) => grant.videos),
+          ...grantedFoldersRef.current.flatMap((grant) => grant.folders.flatMap((folder) => folder.videos)),
+        ];
+        const removedRecords = new Map(allCachedVideos.filter(wasDeleted).map((video) => [video.id, video]));
+        for (const video of successfulTargets) removedRecords.set(video.id, video);
+        const historyIds = new Set<string>();
+        for (const video of removedRecords.values()) {
+          historyIds.add(video.id);
+          const path = realVideoPath(video);
+          if (path) historyIds.add(canonicalFolderKey(path));
+        }
+        const nextData = removeVideoHistoryEntries(data, Array.from(historyIds));
+        const nextVideos = videosRef.current.filter((video) => !wasDeleted(video));
+        const nextFolders = foldersRef.current
+          .map((folder) => ({ ...folder, videos: folder.videos.filter((video) => !wasDeleted(video)) }))
+          .filter((folder) => folder.videos.length > 0);
+        const nextGrants = grantedFoldersRef.current.map((grant) => ({
+          ...grant,
+          videos: grant.videos.filter((video) => !wasDeleted(video)),
+          folders: grant.folders
+            .map((folder) => ({ ...folder, videos: folder.videos.filter((video) => !wasDeleted(video)) }))
+            .filter((folder) => folder.videos.length > 0),
+        }));
+        const canonicalVideos = nextVideos.map((video) => ({ ...video, folderPath: video.folderPath ? canonicalFolderKey(video.folderPath) : undefined }));
+        const canonicalFolders = normalizeFolders(nextFolders);
+        const canonicalGrants = nextGrants.map((grant) => ({
+          ...grant,
+          videos: grant.videos.map((video) => ({ ...video, folderPath: video.folderPath ? canonicalFolderKey(video.folderPath) : undefined })),
+          folders: normalizeFolders(grant.folders),
+        }));
+        const nextMetadata = { ...metadataByVideoIdRef.current };
+        for (const video of removedRecords.values()) delete nextMetadata[video.id];
+        await Promise.all([
+          saveLocalData(nextData),
+          saveCachedLibrary(canonicalVideos, canonicalFolders, canonicalGrants, allFilesDirectoryMtimes.current, cacheScanProfile.current.extensions, cacheScanProfile.current.hiddenItemsIncluded),
+        ]);
+        videosRef.current = canonicalVideos;
+        foldersRef.current = canonicalFolders;
+        grantedFoldersRef.current = canonicalGrants;
+        metadataByVideoIdRef.current = nextMetadata;
+        setVideos(canonicalVideos);
+        setFolders(canonicalFolders);
+        setGrantedFolders(canonicalGrants);
+        setMetadataByVideoId(nextMetadata);
+        setData(nextData);
+      }
+
+      const deletedCount = successfulTargets.length;
+      setSelectedIds(failedSelectionIds);
+      setDeleteTargets([]);
+      setNotice(deletedCount === 0
+        ? "Couldn't delete the selected videos"
+        : `Deleted ${deletedCount} video${deletedCount === 1 ? "" : "s"}${failedSelectionIds.length ? `, ${failedSelectionIds.length} failed` : ""}`);
+    } catch {
+      setNotice("Couldn't delete the selected videos");
+    } finally {
+      deleteActiveRef.current = false;
+      setDeleteBusy(false);
+    }
+  };
+  const openRenameDialog = () => {
+    const selected = selectedVideos();
+    if (selected.length !== 1) return;
+    const video = selected[0];
+    const path = realVideoPath(video);
+    if (!path || !path.startsWith("/") || !video.uri.startsWith("file://") || !video.folderPath) {
+      setNotice("This video can't be renamed here");
+      return;
+    }
+    const dot = video.filename.lastIndexOf(".");
+    const extension = dot > 0 && dot < video.filename.length - 1 ? video.filename.slice(dot) : "";
+    const baseName = extension ? video.filename.slice(0, dot) : video.filename;
+    setRenameRequest({ sourcePath: canonicalFolderKey(path), originalName: video.filename, extension });
+    setRenameValue(baseName);
+    setRenameError("");
+  };
+  const closeRenameDialog = () => {
+    if (renameBusy) return;
+    setRenameRequest(null);
+    setRenameValue("");
+    setRenameError("");
+  };
+  const submitRename = async () => {
+    if (!renameRequest || renameBusy) return;
+    const trimmedName = renameValue.trim();
+    if (!trimmedName || trimmedName.includes("/")) {
+      setRenameError("Enter a valid name");
+      return;
+    }
+    const newName = renameRequest.extension && trimmedName.toLowerCase().endsWith(renameRequest.extension.toLowerCase())
+      ? trimmedName
+      : `${trimmedName}${renameRequest.extension}`;
+    if (newName === renameRequest.originalName) {
+      closeRenameDialog();
+      return;
+    }
+
+    setRenameBusy(true);
+    try {
+      const result = await renameEntry(renameRequest.sourcePath, newName);
+      if (!result.success) {
+        setRenameError(result.error === "invalid_name" ? "Enter a valid name"
+          : result.error === "exists" ? "A file with this name already exists"
+            : result.error === "no_permission" ? "Permission denied"
+              : "Couldn't rename");
+        return;
+      }
+      await carryLibraryEntryChanges([{ source: renameRequest.sourcePath, destination: result.newPath }], true);
+      setRenameRequest(null);
+      setRenameValue("");
+      setRenameError("");
+      setSelectedIds([]);
+      setNotice("Renamed");
+    } catch {
+      setRenameError("Couldn't rename");
+    } finally {
+      setRenameBusy(false);
+    }
+  };
   const openView = () => { setDraft(data.settings); setShowView(true); };
   const closeView = () => { setDraft(data.settings); setShowView(false); };
   const saveView = () => { if (draft.mode === "folders" && data.settings.mode !== "folders") { setBrowsePath(null); setAutoEnteredSingleRoot(false); setCurrentFolder(null); } saveSettings(normalizeSettings(draft)); setShowView(false); setNotice("Saved successfully"); setTimeout(() => setNotice(""), 1800); };
@@ -1922,6 +2277,9 @@ export default function HomeScreen() {
     const displayValue = showFileSortDiagnostics && value === label ? displayName(value) : value;
     return `${displayLabel}: ${displayValue}`;
   }).join(" | ") || "(no items)";
+  const transferPercent = transferProgress && transferProgress.bytesTotal > 0
+    ? Math.max(0, Math.min(100, Math.round(transferProgress.bytesDone / transferProgress.bytesTotal * 100)))
+    : 0;
   return <SafeAreaView style={styles.screen} edges={["top", "left", "right"]}>
     <StatusBar style="light" />
     <View style={styles.header}>
@@ -1955,13 +2313,83 @@ export default function HomeScreen() {
     {scanned && !folderView && data.settings.fields.path ? <View style={[styles.pathBar, { bottom: selectedIds.length ? 68 : 0 }]}><Ionicons name="folder-open-outline" size={14} color={C.folder} /><Text numberOfLines={1} style={styles.pathText}>{folderMode ? browsePath ?? "/storage" : folderVideos[0]?.folderPath ?? current?.title ?? "On this device"}</Text></View> : null}
     {scanned && selectedIds.length ? <View style={styles.bottomBar}><View style={{ flexDirection: "row", gap: 9 }}>
       <IconButton name="checkbox-outline" label="Select all" onPress={() => setSelectedIds((folderMode ? directBrowseVideos : folderVideos).map((video) => video.id))} />
-      <IconButton name="move-outline" label="Move" onPress={() => void transferSelected("move")} />
-      <IconButton name="copy-outline" label="Copy" onPress={() => void transferSelected("copy")} />
+      <IconButton name="move-outline" label="Move" onPress={() => { if (!transferActiveRef.current) openDestinationBrowser("move"); }} />
+      <IconButton name="copy-outline" label="Copy" onPress={() => { if (!transferActiveRef.current) openDestinationBrowser("copy"); }} />
       <IconButton name="flag-outline" label="Mark as" onPress={() => Alert.alert("Mark as", "Choose a state for the selected videos.", [{ text: "Last played", onPress: () => markSelected("lastPlayed") }, { text: "Finished", onPress: () => markSelected("finished") }, { text: "New", onPress: () => markSelected("new") }, { text: "None", onPress: () => markSelected(null) }, { text: "Cancel", style: "cancel" }])} />
-      {selectedIds.length === 1 ? <IconButton name="pencil-outline" label="Rename" onPress={renameNotice} /> : null}
-      <IconButton name="trash-outline" label="Delete" onPress={deleteSelected} />
+      {selectedIds.length === 1 ? <IconButton name="pencil-outline" label="Rename" onPress={openRenameDialog} /> : null}
+      <IconButton name="trash-outline" label="Delete" onPress={openDeleteConfirmation} />
       <IconButton name="close" label="Clear selection" onPress={() => setSelectedIds([])} />
     </View><Text style={styles.bottomCount}>{selectedIds.length} selected</Text><View style={{ flexDirection: "row", gap: 7 }}></View></View> : null}
+
+    {destinationRequest ? <DestinationBrowser
+      mode={destinationRequest.mode}
+      selectedCount={destinationRequest.selectedCount}
+      selectedParentDirs={destinationRequest.selectedParentDirs}
+      onConfirm={(path) => { const request = destinationRequest; setDestinationRequest(null); if (request) setTimeout(() => { void beginDestinationTransfer(request.mode, path); }, 0); }}
+      onClose={() => setDestinationRequest(null)}
+    /> : null}
+
+    <Modal visible={deleteTargets.length > 0} transparent animationType="fade" onRequestClose={closeDeleteConfirmation} statusBarTranslucent>
+      <View style={styles.transferModalBackdrop}><View style={styles.transferDialog}>
+        <Text style={styles.transferDialogTitle}>{deleteTargets.length === 1 ? `Delete "${fileNameWithoutFinalExtension(deleteTargets[0].filename)}"?` : `Delete ${deleteTargets.length} videos?`}</Text>
+        <Text style={styles.transferDialogCopy}>The files will be permanently deleted from this device. This can&apos;t be undone.</Text>
+        <View style={{ flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 24, marginTop: 20 }}>
+          <Pressable disabled={deleteBusy} onPress={closeDeleteConfirmation}><Text style={{ color: C.blue, fontSize: 13, fontWeight: "700", letterSpacing: 0.4, opacity: deleteBusy ? 0.55 : 1 }}>CANCEL</Text></Pressable>
+          <Pressable disabled={deleteBusy} onPress={() => { void performDelete(); }}><Text style={{ color: C.red, fontSize: 13, fontWeight: "700", letterSpacing: 0.4, opacity: deleteBusy ? 0.55 : 1 }}>{deleteBusy ? "DELETING…" : "DELETE"}</Text></Pressable>
+        </View>
+      </View></View>
+    </Modal>
+
+    <Modal visible={renameRequest !== null} transparent animationType="fade" onRequestClose={closeRenameDialog} statusBarTranslucent>
+      <View style={styles.transferModalBackdrop}><View style={styles.transferDialog}>
+        <Text style={styles.transferDialogTitle}>Rename</Text>
+        <TextInput
+          value={renameValue}
+          onChangeText={(value) => { setRenameValue(value); setRenameError(""); }}
+          placeholder="File name"
+          placeholderTextColor={C.tertiary}
+          autoCapitalize="none"
+          autoCorrect={false}
+          autoFocus
+          selectTextOnFocus
+          returnKeyType="done"
+          onSubmitEditing={() => { void submitRename(); }}
+          style={styles.registryInput}
+        />
+        {renameError ? <Text style={{ color: C.red, fontSize: 13, marginTop: 8 }}>{renameError}</Text> : null}
+        <View style={{ flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 24, marginTop: 22 }}>
+          <Pressable disabled={renameBusy} onPress={closeRenameDialog}><Text style={{ color: C.blue, fontSize: 13, fontWeight: "700", letterSpacing: 0.4 }}>CANCEL</Text></Pressable>
+          <Pressable disabled={renameBusy} onPress={() => { void submitRename(); }}><Text style={{ color: C.blue, fontSize: 13, fontWeight: "700", letterSpacing: 0.4, opacity: renameBusy ? 0.55 : 1 }}>RENAME</Text></Pressable>
+        </View>
+      </View></View>
+    </Modal>
+
+    <Modal visible={!!transferConflict} transparent animationType="fade" onRequestClose={cancelTransferConflict} statusBarTranslucent>
+      <View style={styles.transferModalBackdrop}><View style={styles.transferDialog}>
+        <Text style={styles.transferDialogTitle}>Name conflict</Text>
+        <Text style={styles.transferDialogCopy}>{transferConflict?.conflictCount ?? 0} selected videos already exist in this folder.</Text>
+        <View style={styles.transferConflictActions}>
+          <Pressable style={styles.transferDialogButton} onPress={() => resolveTransferConflict("replace")}><Text style={styles.transferDialogButtonText}>Replace</Text></Pressable>
+          <Pressable style={styles.transferDialogButton} onPress={() => resolveTransferConflict("keepBoth")}><Text style={styles.transferDialogButtonText}>Keep both</Text></Pressable>
+          <Pressable style={styles.transferDialogButton} onPress={() => resolveTransferConflict("skip")}><Text style={styles.transferDialogButtonText}>Skip</Text></Pressable>
+          <Pressable style={styles.transferDialogButton} onPress={cancelTransferConflict}><Text style={styles.transferDialogButtonText}>Cancel</Text></Pressable>
+        </View>
+      </View></View>
+    </Modal>
+
+    <Modal visible={!!transferProgress} transparent animationType="fade" onRequestClose={() => {}} statusBarTranslucent>
+      <View style={styles.transferModalBackdrop}><View style={styles.transferProgressDialog}>
+        <Text style={styles.transferProgressTitle}>{transferProgress?.mode === "move" ? "Moving…" : "Copying…"}</Text>
+        {transferProgress?.currentName ? <Text numberOfLines={1} ellipsizeMode="tail" style={styles.transferProgressName}>{displayName(transferProgress.currentName)}</Text> : null}
+        <Text style={styles.transferProgressMeta}>File {transferProgress ? Math.min(transferProgress.fileIndex || 1, transferProgress.fileCount) : 0} of {transferProgress?.fileCount ?? 0}</Text>
+        <View style={styles.transferProgressTrack}><View style={[styles.transferProgressValue, { width: `${transferPercent}%` }]} /></View>
+        <Text style={styles.transferProgressMeta}>{transferPercent}%  •  {formatTransferSize(transferProgress?.bytesDone ?? 0)} of {formatTransferSize(transferProgress?.bytesTotal ?? 0)}</Text>
+        <Pressable disabled={transferCancelPending} style={styles.transferCancelButton} onPress={() => {
+          if (!transferProgress || transferCancelPending) return;
+          if (cancelTransfer(transferProgress.operationId)) setTransferCancelPending(true);
+        }}><Text style={styles.transferCancelText}>CANCEL</Text></Pressable>
+      </View></View>
+    </Modal>
 
     <Modal visible={showView} transparent animationType="fade" onRequestClose={closeView} statusBarTranslucent>
       <View style={styles.viewBackdrop}><Pressable style={StyleSheet.absoluteFill} onPress={closeView} /><View style={styles.viewCard}>
@@ -2050,5 +2478,6 @@ const styles = StyleSheet.create({
   advancedRows: { paddingTop: 4 }, advancedDisclosure: { marginTop: 16, paddingTop: 15, minHeight: 55, borderTopWidth: StyleSheet.hairlineWidth, borderColor: "rgba(255,255,255,0.25)" }, viewFooter: { minHeight: 61, flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 26, paddingHorizontal: 22, borderTopWidth: StyleSheet.hairlineWidth, borderColor: "rgba(255,255,255,0.18)" }, viewCancel: { color: "#fff", fontWeight: "700", fontSize: 14 }, viewDone: { color: C.blue, fontWeight: "700", fontSize: 14 },
   sortGlyphRow: { flexDirection: "row", alignItems: "center", gap: 1, height: 24 }, sortGlyphText: { fontSize: 14, fontWeight: "800", letterSpacing: -0.5 }, sortGlyphStack: { width: 24, height: 24, alignItems: "center", justifyContent: "center" }, glyphPlayOverlay: { position: "absolute", right: -1, bottom: -1, backgroundColor: "#2A2A2C", borderRadius: 6 }, hdGlyph: { width: 25, height: 19, borderWidth: 1.4, borderRadius: 5, alignItems: "center", justifyContent: "center" }, hdGlyphText: { fontSize: 11, fontWeight: "800" }, frameRateGlyph: { height: 24, alignItems: "center", justifyContent: "center" }, frameBars: { height: 7, flexDirection: "row", alignItems: "flex-end", gap: 2, marginTop: -2 }, frameBar: { width: 3, borderRadius: 1 }, advancedLabel: { fontWeight: "400" },
   registryScreen: { flex: 1, backgroundColor: C.background }, registryHeader: { height: 58, flexDirection: "row", alignItems: "center", gap: 15, paddingHorizontal: 15, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: C.line }, registryBack: { width: 40, height: 42, alignItems: "flex-start", justifyContent: "center" }, registryTitle: { color: C.text, fontSize: 20, fontWeight: "700" }, registryList: { paddingBottom: 8 }, registryRow: { height: 54, flexDirection: "row", justifyContent: "space-between", alignItems: "center", borderBottomWidth: StyleSheet.hairlineWidth, borderColor: C.line, paddingHorizontal: 16 }, registryRowSelected: { backgroundColor: "rgba(74,134,232,0.18)" }, registryRowText: { color: C.text, fontSize: 18, fontWeight: "500", letterSpacing: 0.25, flex: 1 }, registryEmpty: { color: C.secondary, textAlign: "center", marginTop: 45 }, registryBottom: { minHeight: 66, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: C.line, flexDirection: "row", alignItems: "center", justifyContent: "space-around", paddingHorizontal: 25 }, registryAction: { color: C.blue, fontSize: 13, fontWeight: "800", letterSpacing: 0.5, textTransform: "uppercase" }, registryActionDisabled: { opacity: 0.35 }, registryRestore: { width: 44, height: 44, alignItems: "center", justifyContent: "center" }, registryDialogBackdrop: { flex: 1, backgroundColor: "rgba(0,0,0,0.68)", justifyContent: "center", paddingHorizontal: 24 }, registryDialog: { backgroundColor: "#252529", borderRadius: 18, padding: 20 }, registryDialogTitle: { color: "#fff", fontSize: 18, fontWeight: "700", marginBottom: 14 }, registryInput: { minHeight: 46, borderRadius: 10, backgroundColor: C.surface, borderWidth: 1, borderColor: C.line, color: C.text, paddingHorizontal: 12, fontSize: 15 }, registryDialogHint: { color: C.secondary, fontSize: 11, marginTop: 8 }, registryError: { color: "#ff747f", fontSize: 12, marginTop: 8 }, registryDialogActions: { flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 24, marginTop: 22 }, registryCancel: { color: "#fff", fontSize: 14, fontWeight: "700", textTransform: "capitalize" },
+  transferModalBackdrop: { flex: 1, alignItems: "center", justifyContent: "center", padding: 20, backgroundColor: "rgba(0,0,0,0.68)" }, transferDialog: { width: "85%", maxWidth: 360, padding: 22, borderRadius: 12, backgroundColor: "#121212" }, transferDialogTitle: { color: "#fff", fontSize: 18, fontWeight: "700" }, transferDialogCopy: { color: C.secondary, fontSize: 14, lineHeight: 20, marginTop: 12 }, transferConflictActions: { flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: 6, marginTop: 20 }, transferDialogButton: { minWidth: 82, minHeight: 42, paddingHorizontal: 10, alignItems: "center", justifyContent: "center" }, transferDialogButtonText: { color: C.blue, fontSize: 13, fontWeight: "700" }, transferProgressDialog: { width: "85%", maxWidth: 360, padding: 22, borderRadius: 12, backgroundColor: "#121212" }, transferProgressTitle: { color: "#fff", fontSize: 18, fontWeight: "600" }, transferProgressName: { color: C.secondary, fontSize: 14, marginTop: 13 }, transferProgressMeta: { color: C.secondary, fontSize: 13, marginTop: 8 }, transferProgressTrack: { height: 6, overflow: "hidden", borderRadius: 3, backgroundColor: "#2A2A2E", marginTop: 14 }, transferProgressValue: { height: "100%", backgroundColor: C.blue }, transferCancelButton: { minHeight: 42, minWidth: 64, alignSelf: "flex-end", alignItems: "center", justifyContent: "center", marginTop: 12, paddingHorizontal: 8 }, transferCancelText: { color: C.blue, fontSize: 13, fontWeight: "700", letterSpacing: 0.4 },
   transferCard: { flexDirection: "row", alignItems: "center", gap: 11, padding: 13, borderRadius: 14, borderWidth: 1, borderColor: C.line, backgroundColor: C.surface, marginBottom: 8 }, transferIcon: { width: 37, height: 37, borderRadius: 12, backgroundColor: C.blueSoft, alignItems: "center", justifyContent: "center" }, outlineButton: { paddingHorizontal: 13, height: 34, justifyContent: "center", borderRadius: 9, borderWidth: 1, borderColor: C.blue }, outlineText: { color: C.blue, fontSize: 11, fontWeight: "700" }, privacyCard: { flexDirection: "row", gap: 9, alignItems: "center", padding: 12, marginTop: 7, backgroundColor: C.blueSoft, borderRadius: 12 }, privacyCopy: { flex: 1, color: C.secondary, fontSize: 11, lineHeight: 16 },
 });

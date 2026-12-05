@@ -14,6 +14,7 @@ export type CachedLibrary = {
 export type GrantedFolder = { uri: string; name: string; videos: PlayerVideo[]; folders: VideoFolder[] };
 
 const CACHE_FILE = "my-video-player-library-v1.json";
+let pendingCacheWrite: Promise<void> = Promise.resolve();
 
 function cacheUri(): string | null {
   return FileSystem.documentDirectory ? `${FileSystem.documentDirectory}${CACHE_FILE}` : null;
@@ -47,7 +48,9 @@ export async function saveCachedLibrary(videos: PlayerVideo[], folders: VideoFol
   if (!uri) return;
 
   const snapshot: CachedLibrary = { videos, folders, grantedFolders, allFilesDirectoryMtimes, scannedExtensions, hiddenItemsIncluded, scannedAt: Date.now() };
-  await FileSystem.writeAsStringAsync(uri, JSON.stringify(snapshot), {
+  const serialized = JSON.stringify(snapshot);
+  pendingCacheWrite = pendingCacheWrite.catch(() => {}).then(() => FileSystem.writeAsStringAsync(uri, serialized, {
     encoding: FileSystem.EncodingType.UTF8,
-  });
+  }));
+  return pendingCacheWrite;
 }
