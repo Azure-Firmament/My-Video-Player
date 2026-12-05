@@ -37,7 +37,7 @@ import * as Brightness from "expo-brightness";
 import * as ScreenOrientation from "expo-screen-orientation";
 import * as VideoThumbnails from "expo-video-thumbnails";
 import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
-import { getVideoMetadata, type VideoMetadata } from "@/lib/video-metadata-cache";
+import { getVideoMetadata, refreshVideoMetadataAfterThumbnailError, type VideoMetadata } from "@/lib/video-metadata-cache";
 import {
   extensionOf,
   realVideoPath,
@@ -661,42 +661,43 @@ function EmptyResults({ title, detail, action, onAction }: { title: string; deta
 }
 
 const folderListStyles = StyleSheet.create({
-  card: { minHeight: 86, flexDirection: "row", alignItems: "center", paddingVertical: 11, gap: 16 },
+  card: { minHeight: 65, flexDirection: "row", alignItems: "center", paddingVertical: 6, gap: 17 },
   icon: { width: 65, height: 50, alignItems: "center", justifyContent: "center", position: "relative" },
-  countBadge: { position: "absolute", right: -3, top: -3, minWidth: 21, minHeight: 21, paddingHorizontal: 2, borderRadius: 11, backgroundColor: C.red, alignItems: "center", justifyContent: "center" },
-  countText: { color: "#fff", fontSize: 12, fontWeight: "700" },
+  countBadge: { position: "absolute", right: -10, top: -10, minWidth: 20, minHeight: 20, paddingHorizontal: 2, borderRadius: 10, backgroundColor: C.red, alignItems: "center", justifyContent: "center" },
+  countText: { color: "#fff", fontSize: 11, fontWeight: "700" },
   info: { flex: 1, minWidth: 0, justifyContent: "center" },
-  title: { color: C.text, fontSize: 20, lineHeight: 24, fontWeight: "400" },
-  metaRow: { flexDirection: "row", alignItems: "center", gap: 8, marginTop: 1 },
-  countLabel: { color: "#C8C8CC", fontSize: 15, lineHeight: 18, flexShrink: 1 },
-  sizeChip: { overflow: "hidden", color: "#C8C8CC", fontSize: 10, lineHeight: 12, backgroundColor: C.chip, paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4 },
-  path: { color: C.secondary, fontSize: 15, lineHeight: 18, marginTop: 1 },
+  title: { color: C.text, fontSize: 15, lineHeight: 20, fontWeight: "400" },
+  metaRow: { flexDirection: "row", alignItems: "center", gap: 8, marginTop: 0 },
+  countLabel: { color: "#C8C8CC", fontSize: 12, lineHeight: 18, flexShrink: 1 },
+  sizeChip: { overflow: "hidden", color: "#C8C8CC", fontSize: 11, lineHeight: 12, backgroundColor: C.chip, paddingHorizontal: 6, paddingVertical: 1, borderRadius: 3 },
+  path: { color: C.secondary, fontSize: 11, lineHeight: 16, marginTop: 0 },
 });
 const videoListStyles = StyleSheet.create({
-  sectionHeader: { color: C.blue, fontSize: 20, fontWeight: "400", letterSpacing: 0, marginHorizontal: 0, marginTop: 12, marginBottom: 12 },
-  regularFont: { fontFamily: "Lexend_400Regular", fontWeight: "normal", lineHeight: undefined },
+  sectionHeader: { color: C.blue, fontSize: 13, fontWeight: "400", letterSpacing: 0, marginHorizontal: 0, marginTop: 8, marginBottom: 8 },
+  regularFont: { fontFamily: "Lexend_400Regular", fontWeight: "normal" },
   mediumFont: { fontFamily: "Lexend_500Medium", fontWeight: "normal" },
-  row: { minHeight: 78, flexDirection: "row", alignItems: "center", paddingVertical: 10, gap: 8 },
-  main: { flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 16 },
+  row: { minHeight: 70, flexDirection: "row", alignItems: "center", paddingVertical: 6, gap: 8 },
+  main: { flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 11 },
   thumbnail: { width: 100, height: 58, backgroundColor: "#1C1C1E", borderRadius: 6, alignItems: "center", justifyContent: "center", position: "relative", overflow: "hidden" },
-  durationBadge: { position: "absolute", right: 6, bottom: 6, backgroundColor: "rgba(0,0,0,0.6)", paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4 },
-  durationText: { color: "#fff", fontSize: 13, fontWeight: "600" },
+  durationBadge: { position: "absolute", right: 6, bottom: 6, backgroundColor: "rgba(0,0,0,0.6)", paddingHorizontal: 4, paddingVertical: 1, borderRadius: 3 },
+  durationText: { color: "#fff", fontSize: 11, fontWeight: "600" },
   textBlock: { flex: 1, minWidth: 0, justifyContent: "center" },
-  title: { color: C.text, fontSize: 20, lineHeight: 24, fontWeight: "400" },
-  played: { color: "#E6E6E6", fontSize: 16, lineHeight: 20, marginTop: 2 },
-  playedFinished: { color: C.secondary, fontSize: 16, lineHeight: 20, marginTop: 2 },
-  playedLexend: { color: "#E6E6E6", fontSize: 16, marginTop: 2, fontFamily: "Lexend_400Regular", fontWeight: "normal" },
-  playedFinishedLexend: { color: C.secondary, fontSize: 16, marginTop: 2, fontFamily: "Lexend_400Regular", fontWeight: "normal" },
-  chipsScroll: { minHeight: 24, flexGrow: 0, marginTop: 4 },
+  title: { color: C.text, fontSize: 15, lineHeight: 20, fontWeight: "400" },
+  played: { color: "#E6E6E6", fontSize: 12, lineHeight: 18, marginTop: 0 },
+  playedFinished: { color: C.secondary, fontSize: 12, lineHeight: 18, marginTop: 0 },
+  playedLexend: { color: "#E6E6E6", fontSize: 12, marginTop: 0, fontFamily: "Lexend_400Regular", fontWeight: "normal" },
+  playedFinishedLexend: { color: C.secondary, fontSize: 12, marginTop: 0, fontFamily: "Lexend_400Regular", fontWeight: "normal" },
+  chipsScroll: { minHeight: 14, flexGrow: 0, marginTop: 3 },
   chipsContent: { flexDirection: "row", alignItems: "center", gap: 6 },
-  chip: { color: "#D0D0D0", fontSize: 13, lineHeight: 16, backgroundColor: "#4A4A4C", paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, flexShrink: 0 },
-  chipLexend: { fontFamily: "Lexend_400Regular", fontWeight: "normal", lineHeight: undefined },
-  kebab: { width: 44, height: 44, alignItems: "center", justifyContent: "center" },
+  chip: { color: "#D0D0D0", fontSize: 11, lineHeight: 12, backgroundColor: "#4A4A4C", paddingHorizontal: 6, paddingVertical: 1, borderRadius: 3, flexShrink: 0 },
+  chipLexend: { fontFamily: "Lexend_400Regular", fontWeight: "normal" },
+  kebab: { width: 44, height: 44, marginRight: -12, alignItems: "center", justifyContent: "center" },
 });
 
 function FolderCard({ folder, layout, lexendLoaded, lastPlayed, titleColor, unplayed, onPress }: { folder: VideoFolder; layout: LibraryLayout; lexendLoaded: boolean; lastPlayed: boolean; titleColor?: string; unplayed: number; onPress: () => void }) {
   const nestedFolders = immediateSubfolderCount(folder);
   const totalBytes = folder.videos.reduce((total, video) => total + (video.fileSize ?? 0), 0);
+  const fontScale = PixelRatio.getFontScale();
   if (layout === "grid") return <Pressable onPress={onPress} style={[styles.folderCard, styles.folderGridCard]}>
     <View style={styles.folderGlyph}><Ionicons name="folder" size={49} color={C.folder} />{unplayed ? <View style={styles.folderCountBadge}><Text style={styles.folderCountText}>{unplayed}</Text></View> : null}</View>
     <View style={{ flex: 1, minWidth: 0 }}>
@@ -708,16 +709,16 @@ function FolderCard({ folder, layout, lexendLoaded, lastPlayed, titleColor, unpl
   </Pressable>;
   return <Pressable onPress={onPress} style={folderListStyles.card}>
     <View style={folderListStyles.icon}>
-      <MCI name="folder" size={58} color={C.folder} />
-      {unplayed ? <View style={folderListStyles.countBadge}><Text style={[folderListStyles.countText, lexendLoaded ? videoListStyles.mediumFont : null]}>{unplayed}</Text></View> : null}
+      <MCI name="folder" size={72} style={{ transform: [{ scaleX: 1.03 }, { scaleY: 0.96 }] }} color={C.folder} />
+      {unplayed ? <View style={folderListStyles.countBadge}><Text style={[folderListStyles.countText, lexendLoaded ? videoListStyles.mediumFont : null, { fontSize: 11, lineHeight: 14 * fontScale }]}>{unplayed}</Text></View> : null}
     </View>
     <View style={folderListStyles.info}>
-      <Text numberOfLines={1} style={[folderListStyles.title, lastPlayed ? { color: C.blue } : null, titleColor ? { color: titleColor } : null, lexendLoaded ? videoListStyles.regularFont : null]}>{folder.title}</Text>
+      <Text numberOfLines={1} style={[folderListStyles.title, { lineHeight: 20 * fontScale }, lastPlayed ? { color: C.blue } : null, titleColor ? { color: titleColor } : null, lexendLoaded ? videoListStyles.regularFont : null]}>{folder.title}</Text>
       <View style={folderListStyles.metaRow}>
-        <Text numberOfLines={1} style={[folderListStyles.countLabel, lexendLoaded ? videoListStyles.regularFont : null]}>{nestedFolders ? `${nestedFolders} ${nestedFolders === 1 ? "folder" : "folders"}` : `${folder.videos.length} ${folder.videos.length === 1 ? "video" : "videos"}`}</Text>
-        <Text style={[folderListStyles.sizeChip, lexendLoaded ? videoListStyles.regularFont : null]}>{formatBytes(totalBytes)}</Text>
+        <Text numberOfLines={1} style={[folderListStyles.countLabel, { lineHeight: 18 * fontScale }, lexendLoaded ? videoListStyles.regularFont : null]}>{nestedFolders ? `${nestedFolders} ${nestedFolders === 1 ? "folder" : "folders"}` : `${folder.videos.length} ${folder.videos.length === 1 ? "video" : "videos"}`}</Text>
+        <Text style={[folderListStyles.sizeChip, lexendLoaded ? videoListStyles.regularFont : null, { lineHeight: 12 * fontScale }]}>{formatBytes(totalBytes)}</Text>
       </View>
-      <Text numberOfLines={1} style={[folderListStyles.path, lexendLoaded ? videoListStyles.regularFont : null]}>{folderParentPath(folder)}</Text>
+      <Text numberOfLines={1} style={[folderListStyles.path, { lineHeight: 16 * fontScale }, lexendLoaded ? videoListStyles.regularFont : null]}>{folderParentPath(folder)}</Text>
     </View>
   </Pressable>;
 }
@@ -726,9 +727,14 @@ function VideoCard({ video, layout, settings, lexendLoaded, lastPlayed, titleCol
   video: PlayerVideo; layout: LibraryLayout; settings: LibrarySettings; lexendLoaded: boolean; lastPlayed: boolean; titleColor?: string; isNew: boolean; playedAt?: number; progress?: number; mark?: MarkState; selected: boolean; onPress: () => void; onLongPress: () => void; onMetadata: (videoId: string, metadata: VideoMetadata) => void;
 }) {
   const [thumb, setThumb] = useState<string | null>(video.thumbnailUri ?? null);
+  const thumbnailRetryAttempted = useRef(false);
+  const thumbnailRequest = useRef(0);
+  const fontScale = PixelRatio.getFontScale();
   const directPath = video.id.startsWith("/storage/") ? video.id : null;
   useEffect(() => {
     let active = true;
+    const requestId = ++thumbnailRequest.current;
+    thumbnailRetryAttempted.current = false;
     if (directPath) {
       void getVideoMetadata(directPath, video.fileSize ?? 0, video.modificationTime ?? 0).then((metadata) => {
         if (!active) return;
@@ -738,8 +744,25 @@ function VideoCard({ video, layout, settings, lexendLoaded, lastPlayed, titleCol
     } else {
       void VideoThumbnails.getThumbnailAsync(video.uri, { time: 700 }).then((result) => { if (active) setThumb(result.uri); }).catch(() => {});
     }
-    return () => { active = false; };
+    return () => { active = false; if (thumbnailRequest.current === requestId) thumbnailRequest.current += 1; };
   }, [directPath, onMetadata, video.fileSize, video.id, video.modificationTime, video.uri]);
+  const handleThumbnailError = () => {
+    setThumb(null);
+    if (thumbnailRetryAttempted.current) return;
+    thumbnailRetryAttempted.current = true;
+    const requestId = thumbnailRequest.current;
+    if (directPath) {
+      void refreshVideoMetadataAfterThumbnailError(directPath, video.fileSize ?? 0, video.modificationTime ?? 0, thumb ?? undefined).then((metadata) => {
+        if (requestId !== thumbnailRequest.current) return;
+        if (metadata.thumbnailUri) setThumb(metadata.thumbnailUri);
+        onMetadata(video.id, metadata);
+      }).catch(() => {});
+    } else {
+      void VideoThumbnails.getThumbnailAsync(video.uri, { time: 700 }).then((result) => {
+        if (requestId === thumbnailRequest.current) setThumb(result.uri);
+      }).catch(() => {});
+    }
+  };
   const ext = extensionOf(video.filename).toUpperCase() || "VIDEO";
   const metadata: VideoMetadataLineItem[] = [
     settings.fields.length ? formatDuration(video.duration) : null,
@@ -758,22 +781,28 @@ function VideoCard({ video, layout, settings, lexendLoaded, lastPlayed, titleCol
     settings.fields.extension ? { key: "extension", label: ext } : null,
     settings.fields.frameRate ? { key: "frameRate", label: video.frameRate ? `${video.frameRate.toFixed(2)} fps` : "— fps" } : null,
     settings.fields.date ? { key: "date", label: new Date(video.creationTime).toLocaleDateString() } : null,
-    settings.fields.path ? { key: "path", label: video.folderPath ?? video.uri } : null,
   ].filter((chip): chip is VideoListChip => chip !== null) : [];
+  const finishedTitle = titleColor === C.secondary;
+  const playedLabelStyle = useMemo(() => [
+    lexendLoaded
+      ? finishedTitle ? videoListStyles.playedFinishedLexend : videoListStyles.playedLexend
+      : finishedTitle ? videoListStyles.playedFinished : videoListStyles.played,
+    { lineHeight: 18 * fontScale },
+  ], [finishedTitle, fontScale, lexendLoaded]);
   return layout === "grid" ? <Pressable onPress={onPress} onLongPress={onLongPress} delayLongPress={380} style={[styles.gridVideo, selected && styles.selectedItem]}>
-    <View style={styles.gridThumb}>{thumb ? <Image source={{ uri: thumb }} style={styles.thumbImage} /> : <Ionicons name="film-outline" size={34} color="#75849A" />}{settings.displayLengthOnThumbnail && settings.fields.length ? <View style={styles.durationBadge}><Text style={styles.durationText}>{formatDuration(video.duration)}</Text></View> : null}{isNew ? <View style={styles.newBadge}><Text style={styles.newBadgeTextLarge}>NEW</Text></View> : null}{mark === "finished" ? <View style={styles.finishedBadge}><Text style={styles.newBadgeText}>FINISHED</Text></View> : null}{lastPlayed ? <View style={styles.lastDot} /> : null}{progress && video.duration > 0 && progress < video.duration ? <View style={styles.progressTrack}><View style={[styles.progressValue, { width: `${Math.max(0, Math.min(100, progress / video.duration * 100))}%` }]} /></View> : null}</View>
+    <View style={styles.gridThumb}>{thumb ? <Image source={{ uri: thumb }} style={styles.thumbImage} onError={handleThumbnailError} /> : <Ionicons name="film-outline" size={34} color="#75849A" />}{settings.displayLengthOnThumbnail && settings.fields.length ? <View style={styles.durationBadge}><Text style={styles.durationText}>{formatDuration(video.duration)}</Text></View> : null}{isNew ? <View style={styles.newBadge}><Text style={styles.newBadgeTextLarge}>NEW</Text></View> : null}{mark === "finished" ? <View style={styles.finishedBadge}><Text style={styles.newBadgeText}>FINISHED</Text></View> : null}{lastPlayed ? <View style={styles.lastDot} /> : null}{progress && video.duration > 0 && progress < video.duration ? <View style={styles.progressTrack}><View style={[styles.progressValue, { width: `${Math.max(0, Math.min(100, progress / video.duration * 100))}%` }]} /></View> : null}</View>
     <Text numberOfLines={2} style={[styles.gridTitle, lastPlayed && styles.lastPlayed, titleColor ? { color: titleColor } : null]}>{displayName(video.filename)}</Text>
     <MetadataLine items={metadata.filter((value) => value !== formatDuration(video.duration)).slice(0, 2)} separator=" · " fallback="Local video" style={styles.gridMeta} />
   </Pressable> : <View style={[videoListStyles.row, selected && styles.selectedItem]}>
     <Pressable onPress={onPress} onLongPress={onLongPress} delayLongPress={380} style={videoListStyles.main}>
-      {settings.fields.thumbnail ? <View style={videoListStyles.thumbnail}>{thumb ? <Image source={{ uri: thumb }} style={styles.thumbImage} /> : <Ionicons name="play" size={19} color={C.blue} />}{isNew ? <View style={styles.newBadge}><Text style={[styles.newBadgeTextLarge, lexendLoaded ? videoListStyles.mediumFont : null]}>NEW</Text></View> : null}{settings.displayLengthOnThumbnail && settings.fields.length ? <View style={videoListStyles.durationBadge}><Text style={[videoListStyles.durationText, lexendLoaded ? videoListStyles.mediumFont : null]}>{formatPlayerTime(video.duration)}</Text></View> : null}</View> : null}
+      {settings.fields.thumbnail ? <View style={videoListStyles.thumbnail}>{thumb ? <Image source={{ uri: thumb }} style={styles.thumbImage} onError={handleThumbnailError} /> : <Ionicons name="play" size={19} color={C.blue} />}{isNew ? <View style={styles.newBadge}><Text style={[styles.newBadgeTextLarge, lexendLoaded ? videoListStyles.mediumFont : null]}>NEW</Text></View> : null}{settings.displayLengthOnThumbnail && settings.fields.length ? <View style={videoListStyles.durationBadge}><Text style={[videoListStyles.durationText, lexendLoaded ? videoListStyles.mediumFont : null]}>{formatPlayerTime(video.duration)}</Text></View> : null}</View> : null}
       <View style={videoListStyles.textBlock}>
-        <Text numberOfLines={1} style={[videoListStyles.title, lastPlayed && styles.lastPlayed, titleColor ? { color: titleColor } : null, lexendLoaded ? videoListStyles.regularFont : null]}>{displayName(video.filename)}</Text>
-        {settings.fields.playTime && playedAt ? <PlayedTimeLabel timestamp={playedAt} numberOfLines={1} style={lexendLoaded ? titleColor === C.secondary ? videoListStyles.playedFinishedLexend : videoListStyles.playedLexend : titleColor === C.secondary ? videoListStyles.playedFinished : videoListStyles.played} /> : null}
-        {rowChips.length ? <ScrollView horizontal nestedScrollEnabled showsHorizontalScrollIndicator={false} style={videoListStyles.chipsScroll} contentContainerStyle={videoListStyles.chipsContent}>{rowChips.map((chip) => <Text key={chip.key} numberOfLines={1} style={[folderListStyles.sizeChip, videoListStyles.chip, lexendLoaded && (chip.key === "resolution" || chip.key === "size") ? videoListStyles.chipLexend : null]}>{chip.label}</Text>)}</ScrollView> : null}
+        <Text numberOfLines={1} style={[videoListStyles.title, { fontSize: 15, lineHeight: 20 * fontScale }, lastPlayed && styles.lastPlayed, titleColor ? { color: titleColor } : null, lexendLoaded ? videoListStyles.regularFont : null]}>{displayName(video.filename)}</Text>
+        {settings.fields.playTime && playedAt ? <PlayedTimeLabel timestamp={playedAt} numberOfLines={1} style={playedLabelStyle} /> : null}
+        {rowChips.length ? <ScrollView horizontal nestedScrollEnabled showsHorizontalScrollIndicator={false} style={videoListStyles.chipsScroll} contentContainerStyle={videoListStyles.chipsContent}>{rowChips.map((chip) => <Text key={chip.key} numberOfLines={1} style={[folderListStyles.sizeChip, videoListStyles.chip, lexendLoaded && (chip.key === "resolution" || chip.key === "size") ? videoListStyles.chipLexend : null, { lineHeight: 12 * fontScale }]}>{chip.label}</Text>)}</ScrollView> : null}
       </View>
     </Pressable>
-    <Pressable accessibilityRole="button" accessibilityLabel="Select video" accessibilityState={{ selected }} onPress={onLongPress} style={videoListStyles.kebab}><Ionicons name="ellipsis-vertical" size={24} color={C.secondary} /></Pressable>
+    <Pressable accessibilityRole="button" accessibilityLabel="Select video" accessibilityState={{ selected }} onPress={onLongPress} style={videoListStyles.kebab}><MCI name="dots-vertical" size={24} color={C.secondary} /></Pressable>
   </View>;
 }
 
@@ -1462,6 +1491,7 @@ function PlayerModal({
 }
 export default function HomeScreen() {
   const [lexendLoaded] = useFonts({ Lexend_400Regular, Lexend_500Medium });
+  const safeInsets = useSafeAreaInsets();
   useFocusEffect(useCallback(() => {
     setPlayedClockScreenFocused(true);
     return () => setPlayedClockScreenFocused(false);
@@ -2103,20 +2133,22 @@ export default function HomeScreen() {
 
       if (!sourceVideo) continue;
       const sourceMetadata = metadataByVideoIdRef.current[sourceVideo.id];
+      const movedMetadata = sourceMetadata ? { ...sourceMetadata, thumbnailUri: null } : undefined;
       const lastSlash = destinationId.lastIndexOf("/");
       const parentPath = lastSlash > 0 ? destinationId.slice(0, lastSlash) : "/";
       const filename = destinationId.slice(lastSlash + 1);
       const movedVideo: PlayerVideo = {
         ...sourceVideo,
-        ...(sourceMetadata ?? {}),
+        ...(movedMetadata ?? {}),
         id: destinationId,
         filename,
         uri: transferFileUri(destinationId),
         albumId: parentPath,
         folderPath: parentPath,
+        thumbnailUri: null,
       };
       nextVideos.push(movedVideo);
-      if (sourceMetadata) nextMetadata[destinationId] = sourceMetadata;
+      if (movedMetadata) nextMetadata[destinationId] = movedMetadata;
 
       const folderIndex = nextFolders.findIndex((folder) => folderEntryKey(folder) === parentPath);
       if (folderIndex >= 0) {
@@ -2595,6 +2627,13 @@ export default function HomeScreen() {
     const displayValue = showFileSortDiagnostics && value === label ? displayName(value) : value;
     return `${displayLabel}: ${displayValue}`;
   }).join(" | ") || "(no items)";
+  const libraryFolderPath = folderMode
+    ? browsePath ?? undefined
+    : data.settings.mode === "all"
+      ? current?.path ?? current?.videos.find((video) => video.folderPath)?.folderPath ?? currentFolder ?? undefined
+      : undefined;
+  const pathBarVisible = scanned && Boolean(libraryFolderPath) && selectedIds.length === 0;
+  const pathBarListPaddingBottom = 54 + 40 + safeInsets.bottom;
   const listSectionHeaderStyle = [videoListStyles.sectionHeader, lexendLoaded ? videoListStyles.regularFont : null];
   const transferPercent = transferProgress && transferProgress.bytesTotal > 0
     ? Math.max(0, Math.min(100, Math.round(transferProgress.bytesDone / transferProgress.bytesTotal * 100)))
@@ -2617,19 +2656,19 @@ export default function HomeScreen() {
       <Text style={styles.supportCaption}>Android may block broad drive roots, Downloads and protected Android folders. Folders mode lists roots only when Android exposes their file paths.</Text>
     </View> : folderView ? <FlatList
       key={`folders-${data.settings.layout}`} data={folderMode && !browsePath ? sortFolderRows(storageRoots) : sortFolderRows(visibleFolders)} keyExtractor={(item) => item.id} numColumns={data.settings.layout === "grid" ? 2 : 1}
-      contentContainerStyle={[styles.listContent, styles.listFill, !visibleFolders.length && styles.emptyList]} columnWrapperStyle={data.settings.layout === "grid" ? styles.gridRow : undefined}
+      contentContainerStyle={[styles.listContent, pathBarVisible ? { paddingBottom: pathBarListPaddingBottom } : null, styles.listFill, !visibleFolders.length && styles.emptyList]} columnWrapperStyle={data.settings.layout === "grid" ? styles.gridRow : undefined}
       refreshControl={<RefreshControl refreshing={busy} onRefresh={() => void scan(false)} tintColor={C.blue} progressBackgroundColor={C.surface} />}
       renderItem={({ item }) => <FolderCard folder={item} layout={data.settings.layout} lexendLoaded={lexendLoaded} lastPlayed={item.videos.some((video) => data.lastPlayedByFolder[video.albumId ?? "device"] === video.id)} titleColor={folderMode ? item.videos.some((video) => video.id === lastPlayedUnfinishedVideoId) ? C.blue : C.text : data.settings.mode === "all" ? item.videos.some((video) => video.id === lastPlayedUnfinishedVideoId) ? C.blue : C.text : undefined} unplayed={item.videos.filter((video) => isNewVideo(video, data)).length} onPress={() => folderMode ? setBrowsePath(item.path ?? null) : openFolder(item)} />}
       ListEmptyComponent={<EmptyResults title="No video folders" detail="Folders appear when Android's media library contains videos." />}
     /> : <FlatList
       key={`videos-${data.settings.layout}`} data={folderMode && browsePath ? directBrowseVideos : folderVideos} keyExtractor={(item) => item.id} numColumns={data.settings.layout === "grid" ? 2 : 1}
-      contentContainerStyle={[styles.listContent, styles.listFill, !(folderMode && browsePath ? directBrowseVideos.length || browseChildren.length : folderVideos.length) && styles.emptyList]} columnWrapperStyle={data.settings.layout === "grid" ? styles.gridRow : undefined}
+      contentContainerStyle={[styles.listContent, pathBarVisible ? { paddingBottom: pathBarListPaddingBottom } : null, styles.listFill, !(folderMode && browsePath ? directBrowseVideos.length || browseChildren.length : folderVideos.length) && styles.emptyList]} columnWrapperStyle={data.settings.layout === "grid" ? styles.gridRow : undefined}
       refreshControl={<RefreshControl refreshing={busy} onRefresh={() => void scan(false)} tintColor={C.blue} progressBackgroundColor={C.surface} />}
       ListHeaderComponent={folderMode && browsePath && (browseChildren.length > 0 || directBrowseVideos.length > 0) ? <View>{browseChildren.length ? <><Text style={data.settings.layout === "list" ? listSectionHeaderStyle : [styles.folderVideosLabel, { marginTop: 0 }]}>Folders</Text>{sortFolderRows(browseChildren).map((folder) => <FolderCard key={folder.id} folder={folder} layout={data.settings.layout} lexendLoaded={lexendLoaded} lastPlayed={folder.videos.some((video) => data.lastPlayedByFolder[video.albumId ?? "device"] === video.id)} titleColor={folder.videos.some((video) => video.id === lastPlayedUnfinishedInBrowse) ? C.blue : C.text} unplayed={folder.videos.filter((video) => isNewVideo(video, data)).length} onPress={() => setBrowsePath(folder.path ?? null)} />)}</> : null}{directBrowseVideos.length ? <Text style={data.settings.layout === "list" ? listSectionHeaderStyle : [styles.folderVideosLabel, !browseChildren.length && { marginTop: 0 }]}>Videos</Text> : null}</View> : currentFolder !== null ? <View>{data.settings.mode === "folders" && openedChildFolders.length ? <><Text style={data.settings.layout === "list" ? listSectionHeaderStyle : styles.folderVideosLabel}>Folders</Text>{openedChildFolders.map((folder) => <FolderCard key={folder.id} folder={folder} layout={data.settings.layout} lexendLoaded={lexendLoaded} lastPlayed={folder.videos.some((video) => data.lastPlayedByFolder[video.albumId ?? "device"] === video.id)} unplayed={folder.videos.filter((video) => isNewVideo(video, data)).length} onPress={() => openFolder(folder)} />)}</> : null}<Text style={data.settings.layout === "list" ? listSectionHeaderStyle : styles.folderVideosLabel}>Videos</Text></View> : undefined}
       renderItem={({ item }) => <VideoCard video={item} layout={data.settings.layout} settings={data.settings} lexendLoaded={lexendLoaded} isNew={isNewVideo(item, data)} playedAt={data.playedAt[item.id]} progress={data.progress[item.id]} mark={data.marks[item.id]} selected={selectedIds.includes(item.id)} lastPlayed={data.lastPlayedByFolder[item.albumId ?? "device"] === item.id} titleColor={data.settings.mode === "files" && currentFolder === null ? isPlayHistoryVideoFinished(item, data) ? C.secondary : lastPlayedUnfinishedVideoId === item.id ? C.blue : C.text : data.settings.mode === "all" && currentFolder !== null ? isPlayHistoryVideoFinished(item, data) ? C.secondary : lastPlayedUnfinishedInCurrentFolder === item.id ? C.blue : C.text : folderMode && browsePath ? isPlayHistoryVideoFinished(item, data) ? C.secondary : lastPlayedUnfinishedInBrowse === item.id ? C.blue : C.text : undefined} onLongPress={() => toggleSelection(item)} onMetadata={receiveVideoMetadata} onPress={() => { if (selectedIds.length) { toggleSelection(item); return; } setPlayerPlaylist([...visiblePlaybackVideos]); setSelectedVideo(item); }} /> }
       ListEmptyComponent={folderMode && browsePath && browseChildren.length ? undefined : currentFolder !== null ? <EmptyResults title="No videos found in this folder" detail={`Looked for folder key: ${currentFolder}. ${folderEmptyReason}`} /> : folderMode && browsePath ? undefined : <EmptyResults title="No videos here" detail="Try another folder or scan the device again." action="Scan again" onAction={() => void scan()} />}
     />}
-    {scanned && !folderView && data.settings.fields.path ? <View style={[styles.pathBar, { bottom: selectedIds.length ? 68 : 0 }]}><Ionicons name="folder-open-outline" size={14} color={C.folder} /><Text numberOfLines={1} style={styles.pathText}>{folderMode ? browsePath ?? "/storage" : folderVideos[0]?.folderPath ?? current?.title ?? "On this device"}</Text></View> : null}
+    {pathBarVisible ? <View pointerEvents="none" style={[styles.pathBar, { bottom: safeInsets.bottom }]}><MCI name="folder" size={24} color="#B8B8BD" /><Text numberOfLines={1} ellipsizeMode="head" style={[styles.pathText, lexendLoaded ? videoListStyles.regularFont : null]}>{libraryFolderPath}</Text></View> : null}
     {scanned && selectedIds.length ? <View style={styles.bottomBar}><View style={{ flexDirection: "row", gap: 9 }}>
       <IconButton name="checkbox-outline" label="Select all" onPress={() => setSelectedIds((folderMode ? directBrowseVideos : folderVideos).map((video) => video.id))} />
       <IconButton name="move-outline" label="Move" onPress={() => { if (!transferActiveRef.current) openDestinationBrowser("move"); }} />
@@ -2808,7 +2847,7 @@ const styles = StyleSheet.create({
   advancedBox: { backgroundColor: C.surface, borderRadius: 13, paddingHorizontal: 12, borderWidth: 1, borderColor: C.line }, toggleRow: { minHeight: 57, flexDirection: "row", alignItems: "center", justifyContent: "space-between", borderBottomWidth: StyleSheet.hairlineWidth, borderColor: C.line, paddingVertical: 9 }, switch: { width: 37, height: 21, borderRadius: 12, backgroundColor: "#333840", padding: 3, justifyContent: "center" }, switchOn: { backgroundColor: C.blue }, knob: { width: 15, height: 15, borderRadius: 8, backgroundColor: "#fff" }, knobOn: { alignSelf: "flex-end" }, capabilityNote: { color: C.tertiary, fontSize: 10, lineHeight: 15, paddingVertical: 9 },
   modalActions: { paddingHorizontal: 18, paddingVertical: 12, paddingBottom: 14, borderTopWidth: StyleSheet.hairlineWidth, borderColor: C.line, flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 10 }, cancelButton: { minHeight: 46, paddingHorizontal: 18, justifyContent: "center" }, cancelText: { color: C.secondary, fontSize: 13, fontWeight: "600" },
   playerHeader: { minHeight: 58, flexDirection: "row", alignItems: "center", paddingHorizontal: 10, gap: 8 }, playerInfo: { paddingHorizontal: 20, paddingTop: 22, gap: 7 }, playerMeta: { color: C.secondary, fontSize: 12 }, offlineNote: { color: C.secondary, fontSize: 11, marginTop: 12 }, playerActions: { flexDirection: "row", justifyContent: "center", gap: 32, marginTop: 26 }, skipButton: { width: 78, height: 62, alignItems: "center", justifyContent: "center", gap: 3 }, skipLabel: { color: C.secondary, fontSize: 9 },
-  playerScreen: { flex: 1, backgroundColor: "#000", justifyContent: "center" }, sectionLabel: { height: 20, paddingHorizontal: 18, justifyContent: "center" }, sectionLabelText: { color: C.blue, fontSize: 10, fontWeight: "700", textTransform: "uppercase" }, pathBar: { position: "absolute", bottom: 68, left: 0, right: 0, height: 26, paddingHorizontal: 16, backgroundColor: C.background, flexDirection: "row", alignItems: "center", gap: 7, borderTopWidth: StyleSheet.hairlineWidth, borderColor: C.line }, pathText: { color: C.secondary, flex: 1, fontSize: 10 }, unlockButton: { position: "absolute", width: 44, height: 44, zIndex: 5, alignItems: "center", justifyContent: "center" }, videoViewport: { width: "100%", height: "100%", backgroundColor: "#000", alignItems: "center", justifyContent: "center" }, videoView: { width: "100%", height: "100%" }, playerControls: { ...StyleSheet.absoluteFill, justifyContent: "space-between" }, playerError: { position: "absolute", left: 18, right: 18, top: "36%", padding: 15, borderRadius: 13, backgroundColor: "rgba(35, 18, 20, 0.96)", borderWidth: 1, borderColor: C.red }, playerErrorTitle: { color: "#fff", fontSize: 15, fontWeight: "700", marginBottom: 7 }, playerErrorCopy: { color: "#f3dfe1", fontSize: 11, lineHeight: 16, marginTop: 3 }, playerTop: { width: "100%", paddingHorizontal: 8, paddingBottom: 8, gap: 12 }, playerTitleRow: { width: "100%", minHeight: 44, flexDirection: "row", alignItems: "center", gap: 8 }, topActions: { width: "100%", minHeight: 44, flexGrow: 0 }, topActionsContent: { flexDirection: "row", alignItems: "center", gap: 10, paddingRight: 8 }, playerActionButton: { width: 44, height: 44, alignItems: "center", justifyContent: "center", position: "relative", overflow: "visible" }, playerActionCircle: { width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: "#1c1c1e" }, playerActionInactive: { opacity: 0.42 }, abActionGlyph: { alignItems: "center", justifyContent: "center" }, abActionText: { color: "#fff", fontSize: 17, lineHeight: 17, fontWeight: "700" }, speedActionText: { color: "#fff", fontSize: 22, fontWeight: "700" }, longPressTip: { position: "absolute", left: 0, top: 66, zIndex: 50, paddingHorizontal: 15, paddingVertical: 10, borderRadius: 8, backgroundColor: "#eef3e8", elevation: 8 }, longPressTipText: { color: "#202124", fontSize: 14, fontWeight: "500" }, playerTitle: { flex: 1, minWidth: 0, color: "#fff", fontSize: 14, fontWeight: "600" }, quickActions: { alignItems: "center", gap: 18, paddingHorizontal: 18, paddingVertical: 10 }, quickAction: { alignItems: "center", width: 66, gap: 5 }, actionCircle: { width: 42, height: 42, borderRadius: 21, backgroundColor: "rgba(40,40,44,0.92)", alignItems: "center", justifyContent: "center" }, actionActive: { backgroundColor: C.blue }, actionGlyph: { color: "#fff", fontSize: 12, fontWeight: "700" }, actionLabel: { color: "#fff", fontSize: 9 }, playerBottom: { width: "100%", paddingHorizontal: 12, paddingBottom: 18, gap: 12 }, seekRow: { width: "100%", flexDirection: "row", alignItems: "center", gap: 18 }, seekTime: { color: "#fff", fontSize: 16, minWidth: 54, textAlign: "center", fontVariant: ["tabular-nums"] }, transportRow: { width: "100%", flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 8 }, transportLeft: { justifyContent: "center", alignItems: "flex-start" }, transportCenter: { flex: 1, flexDirection: "row", alignItems: "center", gap: 4, justifyContent: "center" }, transportRight: { flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 10 }, transportButton: { width: 32, height: 44, alignItems: "center", justifyContent: "center" }, zoomGlyphFrame: { width: 30, height: 24, borderRadius: 4, borderWidth: 2, borderColor: "#fff", alignItems: "center", justifyContent: "center" }, thumbImage: { ...StyleSheet.absoluteFill, width: "100%", height: "100%", resizeMode: "cover" }, progressTrack: { position: "absolute", bottom: 0, left: 0, right: 0, height: 3, backgroundColor: "rgba(255,255,255,0.35)" }, progressValue: { height: "100%", backgroundColor: C.blue }, selectedItem: { backgroundColor: "#131f31" }, finishedBadge: { position: "absolute", top: 6, left: 6, backgroundColor: C.blue, borderRadius: 5, paddingHorizontal: 5, paddingVertical: 3 }, newBadge: { position: "absolute", top: 3, left: 3, zIndex: 2, elevation: 2, backgroundColor: C.red, borderRadius: 5, paddingHorizontal: 6, paddingVertical: 2 }, newBadgeText: { color: "#fff", fontSize: 8, fontWeight: "800" }, newBadgeTextLarge: { color: "#fff", fontSize: 11, fontWeight: "800" }, playButton: { width: 54, height: 54, borderRadius: 28, backgroundColor: C.blue, alignItems: "center", justifyContent: "center" }, loopOne: { position: "absolute", color: "#fff", fontSize: 10, fontWeight: "700", right: 0, top: 0 }, loopActionGlyph: { width: 34, height: 34, position: "relative", alignItems: "center", justifyContent: "center" }, playerHint: { position: "absolute", alignSelf: "center", top: "48%", backgroundColor: "rgba(0,0,0,0.75)", paddingHorizontal: 14, paddingVertical: 8, borderRadius: 18 }, playerHintText: { color: "#fff", fontSize: 12 }, abPanel: { position: "absolute", zIndex: 20, right: 16, bottom: 115, width: 245, padding: 13, borderRadius: 14, backgroundColor: "rgba(25,25,27,0.97)" }, zoomPanel: { position: "absolute", zIndex: 21, right: 16, bottom: 115, width: 245, padding: 13, borderRadius: 14, backgroundColor: "rgba(25,25,27,0.97)" }, zoomChoices: { flexDirection: "row", justifyContent: "space-between", gap: 6, marginTop: 12 }, zoomChoice: { flex: 1, paddingVertical: 9, alignItems: "center", borderRadius: 8, backgroundColor: C.raised }, abHeader: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" }, abTitle: { color: "#fff", fontWeight: "700" }, abButtons: { flexDirection: "row", alignItems: "center", justifyContent: "space-around", marginTop: 12 }, abButton: { paddingVertical: 9, paddingHorizontal: 14, borderRadius: 9, backgroundColor: C.raised }, abText: { color: "#fff", fontSize: 12, fontWeight: "600" }, speedLayer: { ...StyleSheet.absoluteFill, zIndex: 30, justifyContent: "center", alignItems: "center", backgroundColor: "rgba(0,0,0,0.48)", paddingHorizontal: 28 }, speedPanel: { padding: 19, borderRadius: 18, backgroundColor: "#202024", gap: 12 }, speedTitle: { color: "#fff", fontSize: 16, fontWeight: "700" }, speedValue: { color: C.blue, fontSize: 22, fontWeight: "700", textAlign: "center" }, speedChips: { flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: 7 }, speedChip: { paddingHorizontal: 10, paddingVertical: 7, borderRadius: 8, backgroundColor: C.chip }, speedChipOn: { backgroundColor: C.blue }, speedChipText: { color: "#fff", fontSize: 11 }, resetSpeed: { color: C.blue, textAlign: "center", fontWeight: "600", paddingVertical: 4 },
+  playerScreen: { flex: 1, backgroundColor: "#000", justifyContent: "center" }, sectionLabel: { height: 20, paddingHorizontal: 18, justifyContent: "center" }, sectionLabelText: { color: C.blue, fontSize: 10, fontWeight: "700", textTransform: "uppercase" }, pathBar: { position: "absolute", left: 0, right: 0, height: 40, paddingHorizontal: 16, backgroundColor: "#2A2A2E", flexDirection: "row", alignItems: "center", gap: 12 }, pathText: { color: "#D8D8DC", flex: 1, minWidth: 0, fontSize: 13 }, unlockButton: { position: "absolute", width: 44, height: 44, zIndex: 5, alignItems: "center", justifyContent: "center" }, videoViewport: { width: "100%", height: "100%", backgroundColor: "#000", alignItems: "center", justifyContent: "center" }, videoView: { width: "100%", height: "100%" }, playerControls: { ...StyleSheet.absoluteFill, justifyContent: "space-between" }, playerError: { position: "absolute", left: 18, right: 18, top: "36%", padding: 15, borderRadius: 13, backgroundColor: "rgba(35, 18, 20, 0.96)", borderWidth: 1, borderColor: C.red }, playerErrorTitle: { color: "#fff", fontSize: 15, fontWeight: "700", marginBottom: 7 }, playerErrorCopy: { color: "#f3dfe1", fontSize: 11, lineHeight: 16, marginTop: 3 }, playerTop: { width: "100%", paddingHorizontal: 8, paddingBottom: 8, gap: 12 }, playerTitleRow: { width: "100%", minHeight: 44, flexDirection: "row", alignItems: "center", gap: 8 }, topActions: { width: "100%", minHeight: 44, flexGrow: 0 }, topActionsContent: { flexDirection: "row", alignItems: "center", gap: 10, paddingRight: 8 }, playerActionButton: { width: 44, height: 44, alignItems: "center", justifyContent: "center", position: "relative", overflow: "visible" }, playerActionCircle: { width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: "#1c1c1e" }, playerActionInactive: { opacity: 0.42 }, abActionGlyph: { alignItems: "center", justifyContent: "center" }, abActionText: { color: "#fff", fontSize: 17, lineHeight: 17, fontWeight: "700" }, speedActionText: { color: "#fff", fontSize: 22, fontWeight: "700" }, longPressTip: { position: "absolute", left: 0, top: 66, zIndex: 50, paddingHorizontal: 15, paddingVertical: 10, borderRadius: 8, backgroundColor: "#eef3e8", elevation: 8 }, longPressTipText: { color: "#202124", fontSize: 14, fontWeight: "500" }, playerTitle: { flex: 1, minWidth: 0, color: "#fff", fontSize: 14, fontWeight: "600" }, quickActions: { alignItems: "center", gap: 18, paddingHorizontal: 18, paddingVertical: 10 }, quickAction: { alignItems: "center", width: 66, gap: 5 }, actionCircle: { width: 42, height: 42, borderRadius: 21, backgroundColor: "rgba(40,40,44,0.92)", alignItems: "center", justifyContent: "center" }, actionActive: { backgroundColor: C.blue }, actionGlyph: { color: "#fff", fontSize: 12, fontWeight: "700" }, actionLabel: { color: "#fff", fontSize: 9 }, playerBottom: { width: "100%", paddingHorizontal: 12, paddingBottom: 18, gap: 12 }, seekRow: { width: "100%", flexDirection: "row", alignItems: "center", gap: 18 }, seekTime: { color: "#fff", fontSize: 16, minWidth: 54, textAlign: "center", fontVariant: ["tabular-nums"] }, transportRow: { width: "100%", flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 8 }, transportLeft: { justifyContent: "center", alignItems: "flex-start" }, transportCenter: { flex: 1, flexDirection: "row", alignItems: "center", gap: 4, justifyContent: "center" }, transportRight: { flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 10 }, transportButton: { width: 32, height: 44, alignItems: "center", justifyContent: "center" }, zoomGlyphFrame: { width: 30, height: 24, borderRadius: 4, borderWidth: 2, borderColor: "#fff", alignItems: "center", justifyContent: "center" }, thumbImage: { ...StyleSheet.absoluteFill, width: "100%", height: "100%", resizeMode: "cover" }, progressTrack: { position: "absolute", bottom: 0, left: 0, right: 0, height: 3, backgroundColor: "rgba(255,255,255,0.35)" }, progressValue: { height: "100%", backgroundColor: C.blue }, selectedItem: { backgroundColor: "#131f31" }, finishedBadge: { position: "absolute", top: 6, left: 6, backgroundColor: C.blue, borderRadius: 5, paddingHorizontal: 5, paddingVertical: 3 }, newBadge: { position: "absolute", top: 3, left: 3, zIndex: 2, elevation: 2, backgroundColor: C.red, borderRadius: 5, paddingHorizontal: 6, paddingVertical: 2 }, newBadgeText: { color: "#fff", fontSize: 8, fontWeight: "800" }, newBadgeTextLarge: { color: "#fff", fontSize: 11, fontWeight: "800" }, playButton: { width: 54, height: 54, borderRadius: 28, backgroundColor: C.blue, alignItems: "center", justifyContent: "center" }, loopOne: { position: "absolute", color: "#fff", fontSize: 10, fontWeight: "700", right: 0, top: 0 }, loopActionGlyph: { width: 34, height: 34, position: "relative", alignItems: "center", justifyContent: "center" }, playerHint: { position: "absolute", alignSelf: "center", top: "48%", backgroundColor: "rgba(0,0,0,0.75)", paddingHorizontal: 14, paddingVertical: 8, borderRadius: 18 }, playerHintText: { color: "#fff", fontSize: 12 }, abPanel: { position: "absolute", zIndex: 20, right: 16, bottom: 115, width: 245, padding: 13, borderRadius: 14, backgroundColor: "rgba(25,25,27,0.97)" }, zoomPanel: { position: "absolute", zIndex: 21, right: 16, bottom: 115, width: 245, padding: 13, borderRadius: 14, backgroundColor: "rgba(25,25,27,0.97)" }, zoomChoices: { flexDirection: "row", justifyContent: "space-between", gap: 6, marginTop: 12 }, zoomChoice: { flex: 1, paddingVertical: 9, alignItems: "center", borderRadius: 8, backgroundColor: C.raised }, abHeader: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" }, abTitle: { color: "#fff", fontWeight: "700" }, abButtons: { flexDirection: "row", alignItems: "center", justifyContent: "space-around", marginTop: 12 }, abButton: { paddingVertical: 9, paddingHorizontal: 14, borderRadius: 9, backgroundColor: C.raised }, abText: { color: "#fff", fontSize: 12, fontWeight: "600" }, speedLayer: { ...StyleSheet.absoluteFill, zIndex: 30, justifyContent: "center", alignItems: "center", backgroundColor: "rgba(0,0,0,0.48)", paddingHorizontal: 28 }, speedPanel: { padding: 19, borderRadius: 18, backgroundColor: "#202024", gap: 12 }, speedTitle: { color: "#fff", fontSize: 16, fontWeight: "700" }, speedValue: { color: C.blue, fontSize: 22, fontWeight: "700", textAlign: "center" }, speedChips: { flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: 7 }, speedChip: { paddingHorizontal: 10, paddingVertical: 7, borderRadius: 8, backgroundColor: C.chip }, speedChipOn: { backgroundColor: C.blue }, speedChipText: { color: "#fff", fontSize: 11 }, resetSpeed: { color: C.blue, textAlign: "center", fontWeight: "600", paddingVertical: 4 },
   extensionInputRow: { flexDirection: "row", gap: 8, marginTop: 5, marginBottom: 8 }, textInput: { minHeight: 46, flex: 1, borderRadius: 11, backgroundColor: C.surface, borderWidth: 1, borderColor: C.line, color: C.text, paddingHorizontal: 12, fontSize: 13 }, addButton: { paddingHorizontal: 14, borderRadius: 11, backgroundColor: C.blue, flexDirection: "row", alignItems: "center", gap: 4 }, addButtonText: { color: "#fff", fontWeight: "700", fontSize: 12 }, extensionChips: { flexDirection: "row", flexWrap: "wrap", gap: 7, marginBottom: 18 }, extensionChip: { flexDirection: "row", alignItems: "center", gap: 5, paddingVertical: 7, paddingHorizontal: 9, borderRadius: 10, backgroundColor: C.surface, borderWidth: 1, borderColor: C.line }, extensionText: { color: C.text, fontSize: 11, fontWeight: "600" }, settingsSectionHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 3 },
   viewBackdrop: { flex: 1, backgroundColor: "rgba(0,0,0,0.68)", justifyContent: "center", alignItems: "center", padding: 18 },
   viewCard: { width: "100%", maxWidth: 560, maxHeight: "92%", backgroundColor: "#2A2A2C", borderRadius: 22, overflow: "hidden" },

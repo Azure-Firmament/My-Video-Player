@@ -89,3 +89,17 @@ export async function getVideoMetadata(path: string, size = 0, modifiedTime = 0)
     pending.delete(key);
   }
 }
+
+export async function refreshVideoMetadataAfterThumbnailError(path: string, size = 0, modifiedTime = 0, failedThumbnailUri?: string): Promise<VideoMetadata> {
+  await ensureCacheLoaded();
+  const key = videoMetadataKey(path, size, modifiedTime);
+  const inFlight = pending.get(key);
+  if (inFlight) await inFlight.catch(() => undefined);
+
+  const cached = values.get(key);
+  values.delete(key);
+  const thumbnailUris = new Set([cached?.thumbnailUri, failedThumbnailUri].filter((uri): uri is string => Boolean(uri && /^file:\/\/.*\/cache\/video-[a-f0-9]{64}\.jpg$/i.test(uri))));
+  await Promise.all(Array.from(thumbnailUris, (uri) => FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => {})));
+  persistCache();
+  return getVideoMetadata(path, size, modifiedTime);
+}
