@@ -73,7 +73,7 @@ import {
 import { loadCachedLibrary, saveCachedLibrary, type GrantedFolder } from "@/lib/media-cache";
 import { scanAllFilesStorage } from "@/lib/all-files-scan";
 import { addTransferProgressListener, cancelTransfer, captureVideoFrame, checkConflicts, configureLegacyPictureInPicture, deleteEntries, getAllFilesStorageRoots, isAllFilesAccessGranted, openAllFilesAccessSettings, renameEntry, transferEntries, type TransferConflictPolicy, type TransferMode, type TransferProgressEvent } from "@/modules/all-files-access";
-import DestinationBrowser from "@/components/DestinationBrowser";
+import DestinationBrowser, { FolderShape } from "@/components/DestinationBrowser";
 
 const ACTION_TIP_AUTO_HIDE_MS = 1000;
 const ACTION_TIP_MIN_AFTER_RELEASE_MS = 500;
@@ -325,6 +325,12 @@ class PlayerZoomController {
       this.labelVisible = false;
       this.onLabel(false, this.labelPercent);
     }, ZOOM_LABEL_HIDE_MS);
+  }
+
+  cancelActiveGestures() {
+    this.touchCount = 0;
+    this.multiTouchSequence = false;
+    this.endPinch();
   }
 
   beginPan() {
@@ -662,7 +668,7 @@ function EmptyResults({ title, detail, action, onAction }: { title: string; deta
 
 const folderListStyles = StyleSheet.create({
   card: { minHeight: 65, flexDirection: "row", alignItems: "center", paddingVertical: 6, gap: 17 },
-  icon: { width: 65, height: 50, alignItems: "center", justifyContent: "center", position: "relative" },
+  icon: { width: 65, height: 49, alignItems: "center", justifyContent: "center", position: "relative" },
   countBadge: { position: "absolute", right: -10, top: -10, minWidth: 20, minHeight: 20, paddingHorizontal: 2, borderRadius: 10, backgroundColor: C.red, alignItems: "center", justifyContent: "center" },
   countText: { color: "#fff", fontSize: 11, fontWeight: "700" },
   info: { flex: 1, minWidth: 0, justifyContent: "center" },
@@ -709,7 +715,7 @@ function FolderCard({ folder, layout, lexendLoaded, lastPlayed, titleColor, unpl
   </Pressable>;
   return <Pressable onPress={onPress} style={folderListStyles.card}>
     <View style={folderListStyles.icon}>
-      <MCI name="folder" size={72} style={{ transform: [{ scaleX: 1.03 }, { scaleY: 0.96 }] }} color={C.folder} />
+      <FolderShape />
       {unplayed ? <View style={folderListStyles.countBadge}><Text style={[folderListStyles.countText, lexendLoaded ? videoListStyles.mediumFont : null, { fontSize: 11, lineHeight: 14 * fontScale }]}>{unplayed}</Text></View> : null}
     </View>
     <View style={folderListStyles.info}>
@@ -815,6 +821,8 @@ function PlayerModal({
   resumeAt,
   onPlaybackStarted,
   onTapDiagnostic,
+  isInPictureInPicture,
+  onPictureInPictureChange,
   playerLoop: loop,
   setPlayerLoop: setLoop,
   playerShuffle: shuffle,
@@ -828,6 +836,8 @@ function PlayerModal({
   resumeAt: number;
   onPlaybackStarted: (video: PlayerVideo) => void;
   onTapDiagnostic: (value: PlayerTapDiagnostic) => void;
+  isInPictureInPicture: boolean;
+  onPictureInPictureChange: (active: boolean) => void;
   playerLoop: number;
   setPlayerLoop: React.Dispatch<React.SetStateAction<number>>;
   playerShuffle: boolean;
@@ -848,6 +858,9 @@ function PlayerModal({
   const [orientationReady, setOrientationReady] = useState(() => video.width > 0 && video.height > 0 && pendingVideoOrientationCount === 0 && (video.width > video.height) === (windowDimensions.width > windowDimensions.height));
   const [playing, setPlaying] = useState(true);
   const [pipPlaybackActive, setPipPlaybackActive] = useState(false);
+  const pipVisualMode = Platform.OS === "android" && isInPictureInPicture;
+  const pipVisualModeRef = useRef(pipVisualMode);
+  const previousVideoIdRef = useRef(video.id);
   const supportsAndroidPiP = Platform.OS === "android" && Number(Platform.Version) >= 26;
   const usesLegacyAndroidPiP = supportsAndroidPiP && Number(Platform.Version) < 31;
   const [controls, setControls] = useState(true);
@@ -860,6 +873,8 @@ function PlayerModal({
   const screenshotFeedbackTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const screenshotMounted = useRef(true);
   const pipExitPauseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pipOrientationLock = useRef<{ videoId: string; lock: ScreenOrientation.OrientationLock } | null>(null);
+  const pipOrientationLockPromise = useRef<Promise<ScreenOrientation.OrientationLock | null> | null>(null);
   const [speedOpen, setSpeedOpen] = useState(false);
   const [abOpen, setAbOpen] = useState(false);
   const [pointA, setPointA] = useState<number | null>(null);
@@ -887,7 +902,6 @@ function PlayerModal({
   const [controlsAnim] = useState(() => new Animated.Value(1));
   const safeInsets = useSafeAreaInsets();
   const playerViewportRef = useRef<React.ElementRef<typeof View> | null>(null);
-  const orientationVideoRef = useRef(video);
   const initialLandscapeRef = useRef(windowDimensions.width > windowDimensions.height);
   const manualOrientationVideoIdRef = useRef<string | null>(null);
   const [seeking, setSeeking] = useState(false);
@@ -960,8 +974,69 @@ function PlayerModal({
     }, 2000);
   }, [player, sourceUri, video.filename]);
 
+  const handlePictureInPictureStart = useCallback(() => {
+    if (Platform.OS !== "android") return;
+    pipVisualModeRef.current = true;
+    onPictureInPictureChange(true);
+    if (hideTimer.current) clearTimeout(hideTimer.current);
+    if (unlockTimer.current) clearTimeout(unlockTimer.current);
+    if (tapTimer.current) clearTimeout(tapTimer.current);
+    if (seekSequenceTimer.current) clearTimeout(seekSequenceTimer.current);
+    if (seekHintTimer.current) clearTimeout(seekHintTimer.current);
+    if (longPressTimer.current) clearTimeout(longPressTimer.current);
+    if (longPressReleaseTimer.current) clearTimeout(longPressReleaseTimer.current);
+    hideTimer.current = null;
+    unlockTimer.current = null;
+    tapTimer.current = null;
+    seekSequenceTimer.current = null;
+    seekHintTimer.current = null;
+    longPressTimer.current = null;
+    longPressReleaseTimer.current = null;
+    pendingTap.current = null;
+    seekSequence.current = null;
+    gestureStart.current = null;
+    tapProbe.current = null;
+    zoomController.cancelActiveGestures();
+    setHint("");
+    setGestureHint("");
+    setLongPressTip("");
+    setLongPressTipWidth(null);
+    setLongPressTipPosition(null);
+    longPressTipLabelRef.current = "";
+    quickSpeedController.stop();
+    pipOrientationLockPromise.current = ScreenOrientation.getOrientationLockAsync().then((lock) => {
+      pipOrientationLock.current = { videoId: video.id, lock };
+      return ScreenOrientation.unlockAsync().then(() => lock);
+    }).catch(() => ScreenOrientation.unlockAsync().then(() => null).catch(() => null));
+  }, [onPictureInPictureChange, quickSpeedController, video.id, zoomController]);
   const handlePictureInPictureStop = useCallback(() => {
     if (Platform.OS !== "android") return;
+    pipVisualModeRef.current = false;
+    onPictureInPictureChange(false);
+    zoomController.setLayout(viewportWidth, viewportHeight, video.width, video.height, PixelRatio.get());
+    const restoreOrientation = (lock: ScreenOrientation.OrientationLock | null) => {
+      const saved = pipOrientationLock.current;
+      pipOrientationLock.current = null;
+      pipOrientationLockPromise.current = null;
+      if (saved && saved.videoId === video.id && lock !== null) return ScreenOrientation.lockAsync(lock);
+      const width = video.width > 0 ? video.width : pipDimensions.current.width;
+      const height = video.height > 0 ? video.height : pipDimensions.current.height;
+      if (width > 0 && height > 0) return ensureVideoOrientation(width > height, initialLandscapeRef.current, () => true);
+      return Promise.resolve();
+    };
+    const pendingOrientationLock = pipOrientationLockPromise.current;
+    if (pendingOrientationLock) void pendingOrientationLock.then(restoreOrientation).catch(() => {});
+    else void restoreOrientation(null).catch(() => {});
+    if (controlsRef.current) hideTimer.current = setTimeout(() => {
+      controlsRef.current = false;
+      setControls(false);
+      setLongPressTip("");
+      setLongPressTipWidth(null);
+      setLongPressTipPosition(null);
+      longPressTipLabelRef.current = "";
+      hideTimer.current = null;
+    }, 3500);
+    if (unlockVisible) unlockTimer.current = setTimeout(() => { setUnlockVisible(false); unlockTimer.current = null; }, 2000);
     if (pipExitPauseTimer.current) clearTimeout(pipExitPauseTimer.current);
     pipExitPauseTimer.current = setTimeout(() => {
       pipExitPauseTimer.current = null;
@@ -971,7 +1046,7 @@ function PlayerModal({
         setPlaying(false);
       }
     }, 1200);
-  }, [player, quickSpeedController]);
+  }, [onPictureInPictureChange, player, quickSpeedController, unlockVisible, video.height, video.id, video.width, viewportHeight, viewportWidth, zoomController]);
 
   const ordered = useMemo(() => playlist.length ? playlist : [video], [playlist, video]);
   useEffect(() => {
@@ -993,7 +1068,7 @@ function PlayerModal({
     return () => { void Brightness.setBrightnessAsync(originalBrightness.current).catch(() => {}); if (unlockTimer.current) clearTimeout(unlockTimer.current); };
   }, [video.id, video.width, video.height]);
   useEffect(() => {
-    const orientationVideo = orientationVideoRef.current;
+    const orientationVideo = video;
     const initialLandscape = initialLandscapeRef.current;
     let active = true;
     let dimensionsResolved = false;
@@ -1004,6 +1079,10 @@ function PlayerModal({
       dimensionsResolved = true;
       pipDimensions.current = { width, height };
       configureLegacyPictureInPicture(usesLegacyAndroidPiP && player.playing, width, height);
+      if (pipVisualModeRef.current) {
+        setOrientationReady(true);
+        return;
+      }
       if (manualOrientationVideoIdRef.current === orientationVideo.id) {
         setOrientationReady(true);
         return;
@@ -1049,7 +1128,7 @@ function PlayerModal({
       if (manualOrientationVideoIdRef.current === orientationVideo.id) manualOrientationVideoIdRef.current = null;
       sourceSubscription.remove();
     };
-  }, [player, usesLegacyAndroidPiP]);
+  }, [player, usesLegacyAndroidPiP, video]);
   useEffect(() => {
     if (Platform.OS === "android") {
       void NavigationBar.setVisibilityAsync("hidden").catch(() => {});
@@ -1060,7 +1139,7 @@ function PlayerModal({
     return () => {
       clearInterval(keepImmersive);
       if (Platform.OS === "android") {
-        void NavigationBar.setVisibilityAsync("visible").catch(() => {});
+        void NavigationBar.setVisibilityAsync("hidden").catch(() => {});
       }
     };
   }, []);
@@ -1115,6 +1194,69 @@ function PlayerModal({
       hideTimer.current = null;
     }, 3500) : null;
   }, [clearActionTipForControlsHide]);
+  useLayoutEffect(() => {
+    if (previousVideoIdRef.current === video.id) return;
+    previousVideoIdRef.current = video.id;
+    if (hideTimer.current) clearTimeout(hideTimer.current);
+    if (tapTimer.current) clearTimeout(tapTimer.current);
+    if (seekSequenceTimer.current) clearTimeout(seekSequenceTimer.current);
+    if (seekHintTimer.current) clearTimeout(seekHintTimer.current);
+    if (unlockTimer.current) clearTimeout(unlockTimer.current);
+    if (screenshotFeedbackTimer.current) clearTimeout(screenshotFeedbackTimer.current);
+    hideTimer.current = null;
+    tapTimer.current = null;
+    seekSequenceTimer.current = null;
+    seekHintTimer.current = null;
+    unlockTimer.current = null;
+    screenshotFeedbackTimer.current = null;
+    pendingTap.current = null;
+    seekSequence.current = null;
+    gestureStart.current = null;
+    tapProbe.current = null;
+    multiTouchGesture.current = false;
+    screenshotLastTapAt.current = 0;
+    setPointA(null);
+    setPointB(null);
+    setSpeed(1);
+    setQuickSpeedIndex(QUICK_SPEED_START_INDEX);
+    setPlayerRate(player, 1);
+    setSpeedOpen(false);
+    setAbOpen(false);
+    setZoomOpen(false);
+    setZoomLabel({ visible: false, percent: 100 });
+    setLongPressTip("");
+    setLongPressTipWidth(null);
+    setLongPressTipPosition(null);
+    longPressTipLabelRef.current = "";
+    setHint("");
+    setGestureHint("");
+    setScreenshotFeedback(null);
+    setPlayerError(null);
+    setSeeking(false);
+    setLocked(false);
+    setUnlockVisible(false);
+    if (pipVisualModeRef.current) {
+      controlsRef.current = true;
+      setControls(true);
+    } else setControlsVisible(true);
+    setDuration(video.duration || 0);
+    setSeconds(0);
+    setPlaying(false);
+    lastProgressBoundaryRef.current = null;
+    pipDimensions.current = { width: video.width, height: video.height };
+    zoomController.setMode("fit");
+    quickSpeedController.stop();
+    const sourceSubscription = player.addListener("sourceLoad", () => {
+      const nextDuration = player.duration || video.duration || 0;
+      const nextPosition = resumeAt > 0 && (!nextDuration || resumeAt < nextDuration - 2) ? resumeAt : 0;
+      if (nextPosition > 0) setPlayerTime(player, nextPosition);
+      setSeconds(nextPosition);
+      setDuration(nextDuration);
+      player.play();
+      setPlaying(true);
+    });
+    return () => sourceSubscription.remove();
+  }, [player, quickSpeedController, resumeAt, setControlsVisible, video.duration, video.height, video.id, video.width, zoomController]);
   useEffect(() => {
     controlsRef.current = true;
     hideTimer.current = setTimeout(() => {
@@ -1430,12 +1572,13 @@ function PlayerModal({
   const quickSpeedVisibleEnd = Math.min(QUICK_SPEED_STEPS.length, quickSpeedIndex + 3);
   const quickSpeedText = (value: number) => `${Number.isInteger(value) ? value.toFixed(1) : value}x`;
 
-  return <Modal visible animationType="fade" onRequestClose={() => { if (speedOpen) setSpeedOpen(false); else if (zoomOpen) setZoomOpen(false); else if (abOpen) setAbOpen(false); else onClose(); }} statusBarTranslucent supportedOrientations={["portrait", "landscape", "portrait-upside-down", "landscape-left", "landscape-right"]}>
-    <GestureHandlerRootView style={{ flex: 1 }}>
-    <View style={styles.playerScreen}>
+  return <Modal visible animationType="fade" transparent={pipVisualMode} onRequestClose={() => { if (speedOpen) setSpeedOpen(false); else if (zoomOpen) setZoomOpen(false); else if (abOpen) setAbOpen(false); else onClose(); }} statusBarTranslucent supportedOrientations={["portrait", "landscape", "portrait-upside-down", "landscape-left", "landscape-right"]}>
+    <GestureHandlerRootView pointerEvents={pipVisualMode ? "none" : "auto"} style={{ flex: 1 }}>
+    <View style={[styles.playerScreen, pipVisualMode && { backgroundColor: "transparent" }]}>
       <StatusBar hidden />
-      <View ref={playerViewportRef} style={styles.videoViewport} onLayout={(event) => { const { width, height } = event.nativeEvent.layout; zoomController.setLayout(width, height, video.width, video.height, PixelRatio.get()); setViewportWidth(width); setViewportHeight(height); }}>
-        <VideoView ref={videoView} player={player} style={[styles.videoView, { opacity: orientationReady ? 1 : 0, transform: [{ scale: zoomController.renderScale }, { translateX: zoomController.panX }, { translateY: zoomController.panY }] }]} contentFit={fit === "stretch" ? "fill" : "contain"} nativeControls={false} allowsPictureInPicture startsPictureInPictureAutomatically={supportsAndroidPiP && pipPlaybackActive} onPictureInPictureStop={handlePictureInPictureStop} />
+      <View ref={playerViewportRef} style={[styles.videoViewport, pipVisualMode && { backgroundColor: "transparent" }]} onLayout={(event) => { if (pipVisualModeRef.current) return; const { width, height } = event.nativeEvent.layout; zoomController.setLayout(width, height, video.width, video.height, PixelRatio.get()); setViewportWidth(width); setViewportHeight(height); }}>
+        <VideoView ref={videoView} player={player} style={[styles.videoView, { opacity: pipVisualMode || orientationReady ? 1 : 0, transform: pipVisualMode ? [] : [{ scale: zoomController.renderScale }, { translateX: zoomController.panX }, { translateY: zoomController.panY }] }]} contentFit={pipVisualMode ? "contain" : fit === "stretch" ? "fill" : "contain"} nativeControls={false} allowsPictureInPicture startsPictureInPictureAutomatically={supportsAndroidPiP && pipPlaybackActive} onPictureInPictureStart={handlePictureInPictureStart} onPictureInPictureStop={handlePictureInPictureStop} />
+        {!pipVisualMode ? <>
         <GestureDetector gesture={playerGesture}><View pointerEvents="box-only" style={StyleSheet.absoluteFill} onTouchStart={(event) => beginGesture(event.nativeEvent.locationX, event.nativeEvent.locationY, event.nativeEvent.touches.length)} onTouchMove={(event) => updateGesture(event.nativeEvent.locationX, event.nativeEvent.locationY, event.nativeEvent.touches.length)} onTouchEnd={(event) => finishGesture(event.nativeEvent.touches.length)} onTouchCancel={(event) => finishGesture(event.nativeEvent.touches.length)} /></GestureDetector>
         {quickSpeedPillMode ? <View pointerEvents="none" style={{ position: "absolute", top: Math.max(72, safeInsets.top + 56), alignSelf: "center", flexDirection: "row", alignItems: "center", paddingHorizontal: 8, paddingVertical: 6, borderRadius: 20, backgroundColor: "rgba(20,20,20,0.82)", zIndex: 10 }}>{quickSpeedPillMode === "playing" ? <Text style={{ color: "#fff", fontSize: 14, fontWeight: "600", paddingHorizontal: 6 }}>{quickSpeedText(QUICK_SPEED_STEPS[quickSpeedIndex])} Speed Playing</Text> : QUICK_SPEED_STEPS.slice(quickSpeedVisibleStart, quickSpeedVisibleEnd).map((value, offset) => { const index = quickSpeedVisibleStart + offset; const active = index === quickSpeedIndex; return <Text key={value} style={{ color: "#fff", fontSize: 13, fontWeight: active ? "700" : "400", paddingHorizontal: 7, paddingVertical: 4, borderRadius: 14, backgroundColor: active ? C.blue : "transparent" }}>{quickSpeedText(value)}</Text>; })}</View> : null}
         {zoomLabel.visible ? <View pointerEvents="none" style={{ position: "absolute", top: Math.max(72, safeInsets.top + 56), alignSelf: "center", paddingHorizontal: 14, paddingVertical: 7, borderRadius: 18, backgroundColor: "rgba(20,20,20,0.82)", zIndex: 11 }}><Text style={{ color: "#fff", fontSize: 13, fontWeight: "600" }}>{zoomLabel.percent}%</Text></View> : null}
@@ -1484,6 +1627,7 @@ function PlayerModal({
         {abOpen ? <View style={styles.abPanel}><View style={styles.abHeader}><Text style={styles.abTitle}>A - B Repeat</Text><Pressable accessibilityLabel="Close A-B Repeat" onPress={() => setAbOpen(false)}><Ionicons name="close" size={22} color="#fff" /></Pressable></View><View style={styles.abButtons}><Pressable onPress={() => stamp("A")} style={styles.abButton}><Text style={styles.abText}>{pointA === null ? "A" : `A  ${formatDuration(pointA)}`}</Text></Pressable><Text style={{ color: C.tertiary }}>↔</Text><Pressable onPress={() => stamp("B")} style={styles.abButton}><Text style={styles.abText}>{pointB === null ? "B" : `B  ${formatDuration(pointB)}`}</Text></Pressable></View></View> : null}
         {zoomOpen ? <View style={[StyleSheet.absoluteFill, { zIndex: 21 }]}><Pressable style={StyleSheet.absoluteFill} onPress={() => setZoomOpen(false)} /><View style={styles.zoomPanel}><View style={styles.abHeader}><Text style={styles.abTitle}>Zoom</Text><Pressable accessibilityLabel="Close zoom menu" onPress={() => setZoomOpen(false)}><Ionicons name="close" size={22} color="#fff" /></Pressable></View><View style={[styles.zoomChoices, { flexWrap: "wrap" }]}>{ZOOM_MODE_OPTIONS.map(({ key, label }) => <Pressable key={key} onPress={() => toggleFit(key)} style={[styles.zoomChoice, { flexBasis: "30%" }, fit === key && styles.speedChipOn]}><Text style={styles.abText}>{label}</Text></Pressable>)}</View></View></View> : null}
         {speedOpen ? <View style={styles.speedLayer}><Pressable style={StyleSheet.absoluteFill} onPress={() => setSpeedOpen(false)} /><View style={styles.speedPanel}><Text style={styles.speedTitle}>Playback speed</Text><Text style={styles.speedValue}>{speed.toFixed(2)}×</Text><Slider minimumValue={0.25} maximumValue={4} step={0.05} value={speed} minimumTrackTintColor={C.blue} maximumTrackTintColor="#555" thumbTintColor="#fff" onValueChange={setSpeed} onSlidingComplete={(value) => { setSpeed(value); setPlayerRate(player, value); }} /><View style={styles.speedChips}>{[0.25, 0.5, 1, 1.5, 2, 2.5, 3, 4].map((value) => <Pressable key={value} onPress={() => { setSpeed(value); setPlayerRate(player, value); }} style={[styles.speedChip, speed === value && styles.speedChipOn]}><Text style={styles.speedChipText}>{value}×</Text></Pressable>)}</View><Pressable onPress={() => { setSpeed(1); setPlayerRate(player, 1); }}><Text style={styles.resetSpeed}>Reset</Text></Pressable></View></View> : null}
+        </> : null}
       </View>
     </View>
     </GestureHandlerRootView>
@@ -1494,11 +1638,16 @@ export default function HomeScreen() {
   const safeInsets = useSafeAreaInsets();
   useFocusEffect(useCallback(() => {
     setPlayedClockScreenFocused(true);
+    if (Platform.OS === "android") void NavigationBar.setVisibilityAsync("hidden").catch(() => {});
     return () => setPlayedClockScreenFocused(false);
   }, []));
   useEffect(() => {
     setPlayedClockAppForeground(AppState.currentState === "active");
-    const subscription = AppState.addEventListener("change", (state) => setPlayedClockAppForeground(state === "active"));
+    if (Platform.OS === "android") void NavigationBar.setVisibilityAsync("hidden").catch(() => {});
+    const subscription = AppState.addEventListener("change", (state) => {
+      setPlayedClockAppForeground(state === "active");
+      if (state === "active" && Platform.OS === "android") void NavigationBar.setVisibilityAsync("hidden").catch(() => {});
+    });
     return () => {
       subscription.remove();
       setPlayedClockAppForeground(false);
@@ -1528,6 +1677,8 @@ export default function HomeScreen() {
   const [playerLoop, setPlayerLoop] = useState(0);
   const [playerShuffle, setPlayerShuffle] = useState(false);
   const [selectedVideo, setSelectedVideo] = useState<PlayerVideo | null>(null);
+  const [playerInPictureInPicture, setPlayerInPictureInPicture] = useState(false);
+  const [playerComponentKey, setPlayerComponentKey] = useState<string | null>(null);
   const [playerPlaylist, setPlayerPlaylist] = useState<PlayerVideo[]>([]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [renameRequest, setRenameRequest] = useState<{ sourcePath: string; originalName: string; extension: string } | null>(null);
@@ -1571,6 +1722,19 @@ export default function HomeScreen() {
   const initialScanStarted = useRef(false);
   const scanInProgress = useRef(false);
   const settingsRescanPending = useRef<{ requestPermission: boolean; message: string } | null>(null);
+  const modalVisibilityKey = [showView, showSettings, showExtensionRegistry, showAddExtension, batchRenameOpen, deleteTargets.length > 0, Boolean(renameRequest), Boolean(destinationRequest), Boolean(transferConflict), Boolean(transferProgress)].join("|");
+
+  useEffect(() => {
+    if (Platform.OS !== "android") return;
+    const timer = setTimeout(() => { void NavigationBar.setVisibilityAsync("hidden").catch(() => {}); }, 350);
+    return () => clearTimeout(timer);
+  }, [modalVisibilityKey]);
+
+  useEffect(() => {
+    if (Platform.OS !== "android" || selectedVideo) return;
+    const timer = setTimeout(() => { void NavigationBar.setVisibilityAsync("hidden").catch(() => {}); }, 350);
+    return () => clearTimeout(timer);
+  }, [selectedVideo]);
 
   const commitLibrary = useCallback((nextVideos: PlayerVideo[], nextFolders: VideoFolder[], nextGrants = grantedFoldersRef.current) => {
     const canonicalVideos = nextVideos.map((video) => ({ ...video, folderPath: video.folderPath ? canonicalFolderKey(video.folderPath) : undefined }));
@@ -2042,7 +2206,10 @@ export default function HomeScreen() {
       return next;
     });
   }, []);
-  const selectPlayerVideo = useCallback((next: PlayerVideo) => { setSelectedVideo(next); }, []);
+  const selectPlayerVideo = useCallback((next: PlayerVideo) => {
+    if (Platform.OS !== "android" || !playerInPictureInPicture) setPlayerComponentKey(next.id);
+    setSelectedVideo(next);
+  }, [playerInPictureInPicture]);
   const toggleSelection = (video: PlayerVideo) => setSelectedIds((current) => current.includes(video.id) ? current.filter((id) => id !== video.id) : [...current, video.id]);
   const markSelected = (mark: MarkState | null) => {
     setData((previous) => {
@@ -2665,10 +2832,10 @@ export default function HomeScreen() {
       contentContainerStyle={[styles.listContent, pathBarVisible ? { paddingBottom: pathBarListPaddingBottom } : null, styles.listFill, !(folderMode && browsePath ? directBrowseVideos.length || browseChildren.length : folderVideos.length) && styles.emptyList]} columnWrapperStyle={data.settings.layout === "grid" ? styles.gridRow : undefined}
       refreshControl={<RefreshControl refreshing={busy} onRefresh={() => void scan(false)} tintColor={C.blue} progressBackgroundColor={C.surface} />}
       ListHeaderComponent={folderMode && browsePath && (browseChildren.length > 0 || directBrowseVideos.length > 0) ? <View>{browseChildren.length ? <><Text style={data.settings.layout === "list" ? listSectionHeaderStyle : [styles.folderVideosLabel, { marginTop: 0 }]}>Folders</Text>{sortFolderRows(browseChildren).map((folder) => <FolderCard key={folder.id} folder={folder} layout={data.settings.layout} lexendLoaded={lexendLoaded} lastPlayed={folder.videos.some((video) => data.lastPlayedByFolder[video.albumId ?? "device"] === video.id)} titleColor={folder.videos.some((video) => video.id === lastPlayedUnfinishedInBrowse) ? C.blue : C.text} unplayed={folder.videos.filter((video) => isNewVideo(video, data)).length} onPress={() => setBrowsePath(folder.path ?? null)} />)}</> : null}{directBrowseVideos.length ? <Text style={data.settings.layout === "list" ? listSectionHeaderStyle : [styles.folderVideosLabel, !browseChildren.length && { marginTop: 0 }]}>Videos</Text> : null}</View> : currentFolder !== null ? <View>{data.settings.mode === "folders" && openedChildFolders.length ? <><Text style={data.settings.layout === "list" ? listSectionHeaderStyle : styles.folderVideosLabel}>Folders</Text>{openedChildFolders.map((folder) => <FolderCard key={folder.id} folder={folder} layout={data.settings.layout} lexendLoaded={lexendLoaded} lastPlayed={folder.videos.some((video) => data.lastPlayedByFolder[video.albumId ?? "device"] === video.id)} unplayed={folder.videos.filter((video) => isNewVideo(video, data)).length} onPress={() => openFolder(folder)} />)}</> : null}<Text style={data.settings.layout === "list" ? listSectionHeaderStyle : styles.folderVideosLabel}>Videos</Text></View> : undefined}
-      renderItem={({ item }) => <VideoCard video={item} layout={data.settings.layout} settings={data.settings} lexendLoaded={lexendLoaded} isNew={isNewVideo(item, data)} playedAt={data.playedAt[item.id]} progress={data.progress[item.id]} mark={data.marks[item.id]} selected={selectedIds.includes(item.id)} lastPlayed={data.lastPlayedByFolder[item.albumId ?? "device"] === item.id} titleColor={data.settings.mode === "files" && currentFolder === null ? isPlayHistoryVideoFinished(item, data) ? C.secondary : lastPlayedUnfinishedVideoId === item.id ? C.blue : C.text : data.settings.mode === "all" && currentFolder !== null ? isPlayHistoryVideoFinished(item, data) ? C.secondary : lastPlayedUnfinishedInCurrentFolder === item.id ? C.blue : C.text : folderMode && browsePath ? isPlayHistoryVideoFinished(item, data) ? C.secondary : lastPlayedUnfinishedInBrowse === item.id ? C.blue : C.text : undefined} onLongPress={() => toggleSelection(item)} onMetadata={receiveVideoMetadata} onPress={() => { if (selectedIds.length) { toggleSelection(item); return; } setPlayerPlaylist([...visiblePlaybackVideos]); setSelectedVideo(item); }} /> }
+      renderItem={({ item }) => <VideoCard video={item} layout={data.settings.layout} settings={data.settings} lexendLoaded={lexendLoaded} isNew={isNewVideo(item, data)} playedAt={data.playedAt[item.id]} progress={data.progress[item.id]} mark={data.marks[item.id]} selected={selectedIds.includes(item.id)} lastPlayed={data.lastPlayedByFolder[item.albumId ?? "device"] === item.id} titleColor={data.settings.mode === "files" && currentFolder === null ? isPlayHistoryVideoFinished(item, data) ? C.secondary : lastPlayedUnfinishedVideoId === item.id ? C.blue : C.text : data.settings.mode === "all" && currentFolder !== null ? isPlayHistoryVideoFinished(item, data) ? C.secondary : lastPlayedUnfinishedInCurrentFolder === item.id ? C.blue : C.text : folderMode && browsePath ? isPlayHistoryVideoFinished(item, data) ? C.secondary : lastPlayedUnfinishedInBrowse === item.id ? C.blue : C.text : undefined} onLongPress={() => toggleSelection(item)} onMetadata={receiveVideoMetadata} onPress={() => { if (selectedIds.length) { toggleSelection(item); return; } setPlayerPlaylist([...visiblePlaybackVideos]); setPlayerComponentKey(item.id); setPlayerInPictureInPicture(false); setSelectedVideo(item); }} /> }
       ListEmptyComponent={folderMode && browsePath && browseChildren.length ? undefined : currentFolder !== null ? <EmptyResults title="No videos found in this folder" detail={`Looked for folder key: ${currentFolder}. ${folderEmptyReason}`} /> : folderMode && browsePath ? undefined : <EmptyResults title="No videos here" detail="Try another folder or scan the device again." action="Scan again" onAction={() => void scan()} />}
     />}
-    {pathBarVisible ? <View pointerEvents="none" style={[styles.pathBar, { bottom: safeInsets.bottom }]}><MCI name="folder" size={24} color="#B8B8BD" /><Text numberOfLines={1} ellipsizeMode="head" style={[styles.pathText, lexendLoaded ? videoListStyles.regularFont : null]}>{libraryFolderPath}</Text></View> : null}
+    {pathBarVisible ? <View pointerEvents="none" style={[styles.pathBar, { bottom: 0, height: 40 + safeInsets.bottom, paddingBottom: safeInsets.bottom }]}><MCI name="folder" size={24} color="#B8B8BD" /><Text numberOfLines={1} ellipsizeMode="head" style={[styles.pathText, lexendLoaded ? videoListStyles.regularFont : null]}>{libraryFolderPath}</Text></View> : null}
     {scanned && selectedIds.length ? <View style={styles.bottomBar}><View style={{ flexDirection: "row", gap: 9 }}>
       <IconButton name="checkbox-outline" label="Select all" onPress={() => setSelectedIds((folderMode ? directBrowseVideos : folderVideos).map((video) => video.id))} />
       <IconButton name="move-outline" label="Move" onPress={() => { if (!transferActiveRef.current) openDestinationBrowser("move"); }} />
@@ -2817,7 +2984,7 @@ export default function HomeScreen() {
         </Modal>
       </SafeAreaView>
     </Modal>
-    {selectedVideo ? <PlayerModal key={selectedVideo.id} video={selectedVideo} resumeAt={data.progress[selectedVideo.id] ?? 0} playlist={playerPlaylist} playerLoop={playerLoop} setPlayerLoop={setPlayerLoop} playerShuffle={playerShuffle} setPlayerShuffle={setPlayerShuffle} onClose={() => { void ScreenOrientation.unlockAsync().catch(() => {}); setSelectedVideo(null); }} onSelect={selectPlayerVideo} onProgress={persistProgress} onPlaybackStarted={markPlayed} onTapDiagnostic={setLastPlayerTap} /> : null}
+    {selectedVideo ? <PlayerModal key={playerComponentKey ?? selectedVideo.id} video={selectedVideo} resumeAt={data.progress[selectedVideo.id] ?? 0} playlist={playerPlaylist} playerLoop={playerLoop} setPlayerLoop={setPlayerLoop} playerShuffle={playerShuffle} setPlayerShuffle={setPlayerShuffle} isInPictureInPicture={playerInPictureInPicture} onPictureInPictureChange={setPlayerInPictureInPicture} onClose={() => { void ScreenOrientation.unlockAsync().catch(() => {}); setSelectedVideo(null); setPlayerComponentKey(null); setPlayerInPictureInPicture(false); }} onSelect={selectPlayerVideo} onProgress={persistProgress} onPlaybackStarted={markPlayed} onTapDiagnostic={setLastPlayerTap} /> : null}
   </SafeAreaView>;
 }
 

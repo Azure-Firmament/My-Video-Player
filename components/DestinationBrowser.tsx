@@ -1,4 +1,4 @@
-import { Ionicons, MaterialCommunityIcons as MCI } from "@expo/vector-icons";
+import { Ionicons } from "@expo/vector-icons";
 import { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -13,6 +13,7 @@ import {
   useWindowDimensions,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
+import Svg, { Path } from "react-native-svg";
 import {
   createFolder,
   getStorageVolumes,
@@ -45,6 +46,10 @@ const colors = {
   input: "#121212",
 };
 const DECIMAL_GB = 1_000_000_000;
+
+export function FolderShape() {
+  return <Svg width={65} height={49} viewBox="0 0 65 49"><Path fill={colors.folder} d="M5 7V5C5 2.239 7.239 0 10 0H23C25.2 0 27.2 1.1 28.7 2.9L32 7H60C62.761 7 65 9.239 65 12V44C65 46.761 62.761 49 60 49H5C2.239 49 0 46.761 0 44V12C0 9.239 2.239 7 5 7Z" /></Svg>;
+}
 
 function formatGigabytes(bytes: number): string {
   return (bytes / DECIMAL_GB).toFixed(2);
@@ -175,7 +180,7 @@ export default function DestinationBrowser({ mode, selectedCount, selectedParent
 
   const renderFolder = (folder: StorageFolder) => (
     <Pressable key={folder.path} accessibilityRole="button" accessibilityLabel={`Open folder ${folder.name}`} style={styles.folderRow} onPress={() => openFolder(folder)}>
-      <MCI name="folder" size={58} color={colors.folder} style={styles.folderIcon} />
+      <View style={styles.folderIcon}><FolderShape /></View>
       <View style={styles.folderInfo}>
         <Text numberOfLines={1} style={styles.folderName}>{folder.name}</Text>
         <Text style={styles.folderCount}>{folder.folderCount === 1 ? "1 folder" : `${folder.folderCount} folders`}</Text>
@@ -319,7 +324,7 @@ const styles = StyleSheet.create({
   volumeFill: { height: "100%", borderRadius: 3, backgroundColor: colors.green },
   folderList: { paddingHorizontal: 16, paddingBottom: 14 },
   folderRow: { minHeight: 64, flexDirection: "row", alignItems: "center", gap: 19, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.line },
-  folderIcon: { width: 64, height: 56, textAlign: "center", textAlignVertical: "center" },
+  folderIcon: { width: 65, height: 49, alignItems: "center", justifyContent: "center" },
   folderInfo: { flex: 1, minWidth: 0, justifyContent: "center" },
   folderName: { color: colors.text, fontSize: 20 },
   folderCount: { color: colors.secondary, fontSize: 15, marginTop: 2 },
