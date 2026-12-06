@@ -10,6 +10,7 @@ export type TransferProgressEvent = {
   fileCount: number;
   bytesDone: number;
   bytesTotal: number;
+  copyFallback?: boolean;
 };
 type TransferEvents = { onTransferProgress: (event: TransferProgressEvent) => void };
 export type TransferResult = {

@@ -489,10 +489,10 @@ class AllFilesAccessModule : Module() {
 
     var bytesDone = 0L
     var lastProgressAt = 0L
-    fun emitProgress(name: String, index: Int, force: Boolean) {
+    fun emitProgress(name: String, index: Int, force: Boolean, copyFallback: Boolean) {
       val now = SystemClock.elapsedRealtime()
       if (force || now - lastProgressAt >= 200L) {
-        sendTransferProgress(job.operationId, name, index, plans.size, bytesDone, bytesTotal)
+        sendTransferProgress(job.operationId, name, index, plans.size, bytesDone, bytesTotal, copyFallback)
         lastProgressAt = now
       }
     }
@@ -500,7 +500,7 @@ class AllFilesAccessModule : Module() {
     for ((zeroIndex, plan) in plans.withIndex()) {
       if (job.cancelled.get()) break
       val fileIndex = zeroIndex + 1
-      emitProgress(plan.source.name, fileIndex, true)
+      emitProgress(plan.source.name, fileIndex, true, false)
       try {
         if (!plan.source.isFile) {
           failed.add(mapOf("source" to plan.sourcePath, "error" to "source_not_found"))
@@ -540,9 +540,10 @@ class AllFilesAccessModule : Module() {
 
         val temporary = createTransferTemporaryFile(destination)
         try {
+          emitProgress(plan.source.name, fileIndex, true, plan.mode == "move")
           copyIntoTemporaryFile(plan.source, temporary, job) { copiedBytes ->
             bytesDone = if (Long.MAX_VALUE - bytesDone < copiedBytes) Long.MAX_VALUE else bytesDone + copiedBytes
-            emitProgress(plan.source.name, fileIndex, false)
+            emitProgress(plan.source.name, fileIndex, false, plan.mode == "move")
           }
           if (temporary.length() != plan.source.length()) throw IllegalStateException("copy_size_mismatch")
           if (!temporary.setLastModified(sourceModified)) throw IllegalStateException("last_modified_failed")
@@ -601,7 +602,7 @@ class AllFilesAccessModule : Module() {
       } catch (error: Exception) {
         failed.add(mapOf("source" to plan.sourcePath, "error" to (error.message ?: "transfer_failed")))
       } finally {
-        emitProgress(plan.source.name, fileIndex, true)
+        emitProgress(plan.source.name, fileIndex, true, false)
       }
     }
 
@@ -690,7 +691,7 @@ class AllFilesAccessModule : Module() {
     }
   }
 
-  private fun sendTransferProgress(operationId: String, currentName: String, fileIndex: Int, fileCount: Int, bytesDone: Long, bytesTotal: Long) {
+  private fun sendTransferProgress(operationId: String, currentName: String, fileIndex: Int, fileCount: Int, bytesDone: Long, bytesTotal: Long, copyFallback: Boolean = false) {
     try {
       sendEvent(
         "onTransferProgress",
@@ -701,6 +702,7 @@ class AllFilesAccessModule : Module() {
           "fileCount" to fileCount,
           "bytesDone" to bytesDone,
           "bytesTotal" to bytesTotal,
+          "copyFallback" to copyFallback,
         ),
       )
     } catch (_: Exception) {

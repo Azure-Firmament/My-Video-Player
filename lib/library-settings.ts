@@ -17,10 +17,29 @@ export type LibrarySettings = {
   displayLengthOnThumbnail: boolean;
   showHidden: boolean;
   recognizeNomedia: boolean;
+  recycleBin: boolean;
   extensions: string[];
 };
 
 export type MarkState = "lastPlayed" | "finished" | "new";
+
+export type RecycleBinHistorySnapshot = {
+  progress?: number;
+  playedAt?: number;
+  mark?: MarkState;
+  automaticNew: boolean;
+};
+
+export type RecycleBinEntry = {
+  id: string;
+  binnedPath: string;
+  originalPath: string;
+  originalName: string;
+  size: number;
+  deletedAt: number;
+  volumeRoot: string;
+  history: RecycleBinHistorySnapshot;
+};
 
 export type LocalLibraryData = {
   settings: LibrarySettings;
@@ -29,6 +48,7 @@ export type LocalLibraryData = {
   progress: Record<string, number>;
   marks: Record<string, MarkState>;
   autoNewIds: string[];
+  recycleBin: RecycleBinEntry[];
 };
 
 export type PlayHistoryVideo = Pick<PlayerVideo, "id" | "duration">;
@@ -156,6 +176,7 @@ export const DEFAULT_SETTINGS: LibrarySettings = {
   displayLengthOnThumbnail: true,
   showHidden: false,
   recognizeNomedia: true,
+  recycleBin: false,
   extensions: [...STANDARD_EXTENSIONS],
 };
 
@@ -163,7 +184,7 @@ const KEY = "darkplay.local-library.v1";
 let pendingWrite: Promise<void> = Promise.resolve();
 
 export function defaultLocalData(): LocalLibraryData {
-  return { settings: DEFAULT_SETTINGS, playedAt: {}, lastPlayedByFolder: {}, progress: {}, marks: {}, autoNewIds: [] };
+  return { settings: DEFAULT_SETTINGS, playedAt: {}, lastPlayedByFolder: {}, progress: {}, marks: {}, autoNewIds: [], recycleBin: [] };
 }
 
 export function normalizeSettings(input: unknown): LibrarySettings {
@@ -210,6 +231,7 @@ export function normalizeSettings(input: unknown): LibrarySettings {
       typeof raw.displayLengthOnThumbnail === "boolean" ? raw.displayLengthOnThumbnail : true,
     showHidden: typeof raw.showHidden === "boolean" ? raw.showHidden : false,
     recognizeNomedia: typeof raw.recognizeNomedia === "boolean" ? raw.recognizeNomedia : true,
+    recycleBin: typeof raw.recycleBin === "boolean" ? raw.recycleBin : false,
     extensions: Array.from(new Set(extensions.length ? extensions : [...DEFAULT_SETTINGS.extensions])),
   };
 }
@@ -229,6 +251,7 @@ export async function loadLocalData(): Promise<LocalLibraryData> {
       progress: data.progress && typeof data.progress === "object" ? data.progress : {},
       marks: data.marks && typeof data.marks === "object" ? data.marks : {},
       autoNewIds: Array.isArray(data.autoNewIds) ? data.autoNewIds.filter((id): id is string => typeof id === "string") : [],
+      recycleBin: Array.isArray(data.recycleBin) ? data.recycleBin : [],
     };
   } catch {
     return defaultLocalData();

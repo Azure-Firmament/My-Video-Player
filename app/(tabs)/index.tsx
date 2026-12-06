@@ -72,10 +72,11 @@ import {
   type LibrarySettings,
   type LocalLibraryData,
   type MarkState,
+  type RecycleBinEntry,
 } from "@/lib/library-settings";
 import { loadCachedLibrary, saveCachedLibrary, type GrantedFolder } from "@/lib/media-cache";
 import { scanAllFilesStorage } from "@/lib/all-files-scan";
-import { addTransferProgressListener, cancelTransfer, captureVideoFrame, checkConflicts, configureLegacyPictureInPicture, deleteEntries, getAllFilesStorageRoots, isAllFilesAccessGranted, openAllFilesAccessSettings, renameEntry, transferEntries, type TransferConflictPolicy, type TransferMode, type TransferProgressEvent } from "@/modules/all-files-access";
+import { addTransferProgressListener, cancelTransfer, captureVideoFrame, checkConflicts, configureLegacyPictureInPicture, createFolder, deleteEntries, getAllFilesStorageRoots, isAllFilesAccessGranted, openAllFilesAccessSettings, renameEntry, transferEntries, type TransferConflictPolicy, type TransferMode, type TransferProgressEvent } from "@/modules/all-files-access";
 import DestinationBrowser, { FolderShape } from "@/components/DestinationBrowser";
 
 const ACTION_TIP_AUTO_HIDE_MS = 1000;
@@ -107,11 +108,14 @@ type TransferProgressState = TransferProgressEvent & { mode: TransferMode; unsup
 type PlayedTimeMetadata = { kind: "playedTime"; timestamp: number };
 type VideoMetadataLineItem = string | PlayedTimeMetadata;
 type VideoListChip = { key: string; label: string };
+type FolderVideoFinishCount = { directTotal: number; directFinished: number; subtreeTotal: number; subtreeFinished: number };
+const RECYCLE_BIN_DIRECTORY_NAME = ".MyVideoPlayer-Recycle";
 
 type SideTap = { side: "left" | "right"; controlsBefore: boolean; startPosition: number };
 type SideSeekSequence = { side: "left" | "right"; controlsBefore: boolean; basePosition: number; targetPosition: number; seeks: number };
 
 function createTransferOperationId() { return `transfer-${Date.now()}-${Math.random().toString(36).slice(2)}`; }
+function getRecycleBinDeletedAt() { return Date.now(); }
 function currentPipDiagnosticTime() { return new Date().toLocaleTimeString(); }
 function setPlayerTime(player: ReturnType<typeof useVideoPlayer>, value: number) { player.currentTime = value; }
 function setPlayerRate(player: ReturnType<typeof useVideoPlayer>, value: number) { if (player.playbackRate !== value) player.playbackRate = value; }
@@ -451,6 +455,40 @@ function fileNameWithoutFinalExtension(fileName: string): string {
   const dot = fileName.lastIndexOf(".");
   return dot > 0 && dot < fileName.length - 1 ? fileName.slice(0, dot) : fileName;
 }
+function parentDirectoryPath(path: string): string {
+  const normalized = canonicalFolderKey(path).replace(/\/+$/, "");
+  const separator = normalized.lastIndexOf("/");
+  return separator > 0 ? normalized.slice(0, separator) : "/";
+}
+async function ensureRecycleRestoreFolder(volumeRoot: string, targetFolder: string): Promise<string | null> {
+  try {
+    const root = canonicalFolderKey(volumeRoot).replace(/\/+$/, "");
+    const target = canonicalFolderKey(targetFolder).replace(/\/+$/, "");
+    if (!root || (target !== root && !target.startsWith(`${root}/`))) return null;
+    const rootInfo = await FileSystem.getInfoAsync(transferFileUri(root));
+    if (!rootInfo.exists || !rootInfo.isDirectory) return null;
+    let current = root;
+    for (const segment of target.slice(root.length).split("/").filter(Boolean)) {
+      const next = `${current}/${segment}`;
+      let info = await FileSystem.getInfoAsync(transferFileUri(next));
+      if (!info.exists) {
+        const created = await createFolder(current, segment);
+        if (!created.success && created.error !== "exists") return null;
+      }
+      info = await FileSystem.getInfoAsync(transferFileUri(next));
+      if (!info.exists || !info.isDirectory) return null;
+      current = next;
+    }
+    return current;
+  } catch {
+    return null;
+  }
+}
+function formatRecycleBinSize(bytes: number): string {
+  if (!bytes) return "0 MB";
+  if (bytes >= 1024 ** 3) return `${Number((bytes / 1024 ** 3).toFixed(1))} GB`;
+  return `${Number((bytes / 1024 ** 2).toFixed(1))} MB`;
+}
 function formatTransferSize(bytes: number): string {
   const safeBytes = Number.isFinite(bytes) ? Math.max(0, bytes) : 0;
   return safeBytes >= 1_000_000_000 ? `${(safeBytes / 1_000_000_000).toFixed(1)} GB` : `${(safeBytes / 1_000_000).toFixed(1)} MB`;
@@ -642,6 +680,25 @@ function libraryVideoIdentity(video: PlayerVideo): string {
 function folderEntryKey(folder: VideoFolder): string {
   return canonicalFolderKey(folder.path || folder.videos.find((video) => video.folderPath)?.folderPath || folder.id);
 }
+function nativePathForVideo(video: PlayerVideo): string | undefined {
+  const path = realVideoPath(video);
+  return path && path.startsWith("/") && video.uri.startsWith("file://") && video.folderPath
+    ? canonicalFolderKey(path)
+    : undefined;
+}
+function storageVolumeRootForPath(path: string, roots: readonly string[]): string | undefined {
+  const canonicalPath = canonicalFolderKey(path);
+  return roots.map(canonicalFolderKey)
+    .filter((root) => canonicalPath === root || canonicalPath.startsWith(`${root.replace(/\/$/, "")}/`))
+    .sort((first, second) => second.length - first.length)[0];
+}
+function folderListTitleColor(folder: VideoFolder, counts: ReadonlyMap<string, FolderVideoFinishCount>, includeSubtree: boolean, highlighted: boolean): string {
+  if (highlighted) return C.blue;
+  const count = counts.get(folderEntryKey(folder));
+  const total = includeSubtree ? count?.subtreeTotal ?? 0 : count?.directTotal ?? 0;
+  const finished = includeSubtree ? count?.subtreeFinished ?? 0 : count?.directFinished ?? 0;
+  return total > 0 && finished === total ? C.secondary : C.text;
+}
 function normalizeFolders(folders: VideoFolder[]): VideoFolder[] {
   const normalized = new Map<string, VideoFolder>();
   for (const folder of folders) {
@@ -705,7 +762,7 @@ const videoListStyles = StyleSheet.create({
   kebab: { width: 44, height: 44, marginRight: -12, alignItems: "center", justifyContent: "center" },
 });
 
-function FolderCard({ folder, layout, lexendLoaded, lastPlayed, titleColor, unplayed, onPress }: { folder: VideoFolder; layout: LibraryLayout; lexendLoaded: boolean; lastPlayed: boolean; titleColor?: string; unplayed: number; onPress: () => void }) {
+function FolderCard({ folder, layout, lexendLoaded, lastPlayed, titleColor, listTitleColor, unplayed, onPress }: { folder: VideoFolder; layout: LibraryLayout; lexendLoaded: boolean; lastPlayed: boolean; titleColor?: string; listTitleColor?: string; unplayed: number; onPress: () => void }) {
   const nestedFolders = immediateSubfolderCount(folder);
   const totalBytes = folder.videos.reduce((total, video) => total + (video.fileSize ?? 0), 0);
   const fontScale = PixelRatio.getFontScale();
@@ -724,7 +781,7 @@ function FolderCard({ folder, layout, lexendLoaded, lastPlayed, titleColor, unpl
       {unplayed ? <View style={folderListStyles.countBadge}><Text style={[folderListStyles.countText, lexendLoaded ? videoListStyles.mediumFont : null, { fontSize: 11, lineHeight: 14 * fontScale }]}>{unplayed}</Text></View> : null}
     </View>
     <View style={folderListStyles.info}>
-      <Text numberOfLines={1} style={[folderListStyles.title, { lineHeight: 20 * fontScale }, lastPlayed ? { color: C.blue } : null, titleColor ? { color: titleColor } : null, lexendLoaded ? videoListStyles.regularFont : null]}>{folder.title}</Text>
+      <Text numberOfLines={1} style={[folderListStyles.title, { lineHeight: 20 * fontScale }, lastPlayed ? { color: C.blue } : null, titleColor ? { color: titleColor } : null, listTitleColor ? { color: listTitleColor } : null, lexendLoaded ? videoListStyles.regularFont : null]}>{folder.title}</Text>
       <View style={folderListStyles.metaRow}>
         <Text numberOfLines={1} style={[folderListStyles.countLabel, { lineHeight: 18 * fontScale }, lexendLoaded ? videoListStyles.regularFont : null]}>{nestedFolders ? `${nestedFolders} ${nestedFolders === 1 ? "folder" : "folders"}` : `${folder.videos.length} ${folder.videos.length === 1 ? "video" : "videos"}`}</Text>
         <Text style={[folderListStyles.sizeChip, lexendLoaded ? videoListStyles.regularFont : null, { lineHeight: 12 * fontScale }]}>{formatBytes(totalBytes)}</Text>
@@ -928,7 +985,7 @@ function PlayerModal({
   const playerRightInset = Math.max(8, (isLandscape ? landscapeSideInset : safeInsets.right) + 8);
   const bottomLeftInset = Math.max(12, (isLandscape ? landscapeSideInset : safeInsets.left) + 12);
   const bottomRightInset = Math.max(12, (isLandscape ? landscapeSideInset : safeInsets.right) + 12);
-  const playerViewportTopInset = pipVisualMode ? 0 : isLandscape ? 0 : Math.max(portraitTopInset, safeInsets.top);
+  const playerViewportTopInset = pipVisualMode ? 0 : isLandscape ? 0 : portraitTopInset;
   const topActionDiameter = Math.max(36, Math.min(44, (viewportWidth - playerLeftInset - playerRightInset - 58) / 6));
   const topActionIconSize = Math.round(topActionDiameter * (24 / 44));
   const topActionTextSize = Math.round(topActionDiameter * (18 / 44));
@@ -1590,9 +1647,8 @@ function PlayerModal({
   );
   const activeTipWidth = longPressTipWidth ?? Math.ceil(longPressTip.length * 9 + 30);
   const activeTipLeft = longPressTipPosition ? Math.max(0, Math.min(longPressTipPosition.left, viewportWidth - activeTipWidth)) : 0;
-  const quickSpeedVisibleStart = Math.max(0, quickSpeedIndex - 2);
-  const quickSpeedVisibleEnd = Math.min(QUICK_SPEED_STEPS.length, quickSpeedIndex + 3);
   const quickSpeedText = (value: number) => `${Number.isInteger(value) ? value.toFixed(1) : value}x`;
+  const quickSpeedPanelWidth = Math.min(373, Math.max(1, viewportWidth - 32));
 
   return <View pointerEvents={pipVisualMode ? "none" : "auto"} style={[styles.playerScreen, StyleSheet.absoluteFill, { zIndex: 999, elevation: 999 }, pipVisualMode && { backgroundColor: "transparent" }]}>
       <StatusBar hidden />
@@ -1600,7 +1656,11 @@ function PlayerModal({
         <VideoView ref={videoView} player={player} style={[styles.videoView, { opacity: pipVisualMode || orientationReady ? 1 : 0, transform: pipVisualMode ? [] : [{ scale: zoomController.renderScale }, { translateX: zoomController.panX }, { translateY: zoomController.panY }] }]} contentFit={pipVisualMode ? "contain" : fit === "stretch" ? "fill" : "contain"} nativeControls={false} allowsPictureInPicture startsPictureInPictureAutomatically={supportsAndroidPiP && pipPlaybackActive} onPictureInPictureStart={handlePictureInPictureStart} onPictureInPictureStop={handlePictureInPictureStop} />
         {!pipVisualMode ? <>
         <GestureDetector gesture={playerGesture}><View pointerEvents="box-only" style={StyleSheet.absoluteFill} onTouchStart={(event) => beginGesture(event.nativeEvent.locationX, event.nativeEvent.locationY, event.nativeEvent.touches.length)} onTouchMove={(event) => updateGesture(event.nativeEvent.locationX, event.nativeEvent.locationY, event.nativeEvent.touches.length)} onTouchEnd={(event) => finishGesture(event.nativeEvent.touches.length)} onTouchCancel={(event) => finishGesture(event.nativeEvent.touches.length)} /></GestureDetector>
-        {quickSpeedPillMode ? <View pointerEvents="none" style={{ position: "absolute", top: Math.max(72, safeInsets.top + 56), alignSelf: "center", flexDirection: "row", alignItems: "center", paddingHorizontal: 8, paddingVertical: 6, borderRadius: 20, backgroundColor: "rgba(20,20,20,0.82)", zIndex: 10 }}>{quickSpeedPillMode === "playing" ? <Text style={{ color: "#fff", fontSize: 14, fontWeight: "600", paddingHorizontal: 6 }}>{quickSpeedText(QUICK_SPEED_STEPS[quickSpeedIndex])} Speed Playing</Text> : QUICK_SPEED_STEPS.slice(quickSpeedVisibleStart, quickSpeedVisibleEnd).map((value, offset) => { const index = quickSpeedVisibleStart + offset; const active = index === quickSpeedIndex; return <Text key={value} style={{ color: "#fff", fontSize: 13, fontWeight: active ? "700" : "400", paddingHorizontal: 7, paddingVertical: 4, borderRadius: 14, backgroundColor: active ? C.blue : "transparent" }}>{quickSpeedText(value)}</Text>; })}</View> : null}
+        {quickSpeedPillMode ? <View pointerEvents="none" style={styles.quickSpeedOverlay}><View style={[styles.quickSpeedPanel, quickSpeedPillMode === "steps" ? styles.quickSpeedExpanded : styles.quickSpeedCollapsed, quickSpeedPillMode === "steps" ? { width: quickSpeedPanelWidth } : null]}>{quickSpeedPillMode === "steps" ? <>
+          <View style={styles.quickSpeedTicks}><View style={styles.quickSpeedEdgeLabel} /><View style={styles.quickSpeedTickTrack}>{QUICK_SPEED_STEPS.slice(1, -1).map((value, index) => { const stepIndex = index + 1; const active = stepIndex === quickSpeedIndex; return <Text key={value} style={[styles.quickSpeedTickLabel, { left: `${(stepIndex / (QUICK_SPEED_STEPS.length - 1)) * 100}%` }, active && styles.quickSpeedTickActive]}>{quickSpeedText(value)}</Text>; })}</View><View style={styles.quickSpeedEdgeLabel} /></View>
+          <View style={styles.quickSpeedSliderRow}><Text style={styles.quickSpeedEndLabel}>{quickSpeedText(QUICK_SPEED_STEPS[0])}</Text><View style={styles.quickSpeedTrackArea}><View style={styles.quickSpeedTrack} />{QUICK_SPEED_STEPS.slice(1, -1).map((value, index) => { const stepIndex = index + 1; return <View key={value} style={[styles.quickSpeedDot, { left: `${(stepIndex / (QUICK_SPEED_STEPS.length - 1)) * 100}%` }]} />; })}<View style={[styles.quickSpeedKnob, { left: `${(quickSpeedIndex / (QUICK_SPEED_STEPS.length - 1)) * 100}%` }]} /></View><Text style={styles.quickSpeedEndLabel}>{quickSpeedText(QUICK_SPEED_STEPS[QUICK_SPEED_STEPS.length - 1])}</Text></View>
+          <View style={styles.quickSpeedCaptionRow}><MCI name="fast-forward" size={24} color="#D8D8DC" /><Text style={styles.quickSpeedCaption}>{quickSpeedText(QUICK_SPEED_STEPS[quickSpeedIndex])} Speed Playing</Text></View>
+        </> : <View style={styles.quickSpeedCaptionRow}><MCI name="fast-forward" size={24} color="#D8D8DC" /><Text style={styles.quickSpeedCaption}>{quickSpeedText(QUICK_SPEED_STEPS[quickSpeedIndex])} Speed Playing</Text></View>}</View></View> : null}
         {zoomLabel.visible ? <View pointerEvents="none" style={{ position: "absolute", top: Math.max(72, safeInsets.top + 56), alignSelf: "center", paddingHorizontal: 14, paddingVertical: 7, borderRadius: 18, backgroundColor: "rgba(20,20,20,0.82)", zIndex: 11 }}><Text style={{ color: "#fff", fontSize: 13, fontWeight: "600" }}>{zoomLabel.percent}%</Text></View> : null}
         {screenshotFeedback ? <View pointerEvents="none" style={{ position: "absolute", bottom: Math.max(88, safeInsets.bottom + 84), alignSelf: "center", paddingHorizontal: 14, paddingVertical: 7, borderRadius: 18, backgroundColor: "rgba(20,20,20,0.82)", zIndex: 12 }}><Text style={{ color: "#fff", fontSize: 13, fontWeight: "600" }}>{screenshotFeedback === "saved" ? "Screenshot saved" : "Couldn't save screenshot"}</Text></View> : null}
         {playerError ? <View style={styles.playerError}><Text style={styles.playerErrorTitle}>Unable to play this video</Text><Text style={styles.playerErrorCopy}>Source tried: {sourceUri}</Text><Text style={styles.playerErrorCopy}>Player error: {playerError}</Text></View> : null}
@@ -1654,7 +1714,10 @@ function PlayerModal({
 export default function HomeScreen() {
   const [lexendLoaded] = useFonts({ Lexend_400Regular, Lexend_500Medium });
   const safeInsets = useSafeAreaInsets();
-  const [portraitStatusInset] = useState(() => Math.max(safeInsets.top, NativeStatusBar.currentHeight ?? 0));
+  const [portraitStatusInset] = useState(() => {
+    const statusBarHeight = NativeStatusBar.currentHeight;
+    return statusBarHeight != null && statusBarHeight > 0 ? statusBarHeight : safeInsets.top;
+  });
   const libraryWindowDimensions = useWindowDimensions();
   const [screenDimensions, setScreenDimensions] = useState(() => Dimensions.get("screen"));
   useFocusEffect(useCallback(() => {
@@ -1689,6 +1752,14 @@ export default function HomeScreen() {
   const [showView, setShowView] = useState(false);
   const [sortGridWidth, setSortGridWidth] = useState(0);
   const [showSettings, setShowSettings] = useState(false);
+  const [showRecycleBin, setShowRecycleBin] = useState(false);
+  const [recycleBinSelectedPaths, setRecycleBinSelectedPaths] = useState<string[]>([]);
+  const recycleBinLongPressPathsRef = useRef(new Set<string>());
+  const [recycleBinChecking, setRecycleBinChecking] = useState(false);
+  const [recycleBinBusy, setRecycleBinBusy] = useState(false);
+  const [recycleBinConfirm, setRecycleBinConfirm] = useState<"selected" | "all" | null>(null);
+  const [recycleBinNotice, setRecycleBinNotice] = useState("");
+  const [recycleBinNow, setRecycleBinNow] = useState(0);
   const [showExtensionRegistry, setShowExtensionRegistry] = useState(false);
   const [showAddExtension, setShowAddExtension] = useState(false);
   const [registryAddText, setRegistryAddText] = useState("");
@@ -1799,7 +1870,7 @@ export default function HomeScreen() {
   const initialScanStarted = useRef(false);
   const scanInProgress = useRef(false);
   const settingsRescanPending = useRef<{ requestPermission: boolean; message: string } | null>(null);
-  const modalVisibilityKey = [showView, showSettings, showExtensionRegistry, showAddExtension, batchRenameOpen, deleteTargets.length > 0, Boolean(renameRequest), Boolean(destinationRequest), Boolean(transferConflict), Boolean(transferProgress)].join("|");
+  const modalVisibilityKey = [showView, showSettings, showRecycleBin, showExtensionRegistry, showAddExtension, batchRenameOpen, deleteTargets.length > 0, Boolean(renameRequest), Boolean(destinationRequest), Boolean(transferConflict), Boolean(transferProgress)].join("|");
 
   useEffect(() => {
     if (Platform.OS !== "android") return;
@@ -1854,6 +1925,37 @@ export default function HomeScreen() {
     }).catch(() => { if (active) setLoaded(true); });
     return () => { active = false; };
   }, []);
+  useEffect(() => {
+    if (!showRecycleBin || !loaded) return;
+    let active = true;
+    const entriesAtOpen = data.recycleBin;
+    void Promise.all(entriesAtOpen.map(async (entry) => {
+      try {
+        const rootInfo = await FileSystem.getInfoAsync(transferFileUri(entry.volumeRoot));
+        if (!rootInfo.exists || !rootInfo.isDirectory) return { path: entry.binnedPath, exists: null as boolean | null };
+        const info = await FileSystem.getInfoAsync(transferFileUri(entry.binnedPath));
+        return { path: entry.binnedPath, exists: info.exists && !info.isDirectory };
+      } catch {
+        return { path: entry.binnedPath, exists: null as boolean | null };
+      }
+    })).then((checks) => {
+      if (!active) return;
+      const missingPaths = new Set(checks.filter((check) => check.exists === false).map((check) => check.path));
+      if (missingPaths.size) {
+        setData((previous) => {
+          const recycleBin = previous.recycleBin.filter((entry) => !missingPaths.has(entry.binnedPath));
+          if (recycleBin.length === previous.recycleBin.length) return previous;
+          const next = { ...previous, recycleBin };
+          void saveLocalData(next);
+          return next;
+        });
+      }
+      const verifiedPaths = new Set(entriesAtOpen.filter((entry) => !missingPaths.has(entry.binnedPath)).map((entry) => entry.binnedPath));
+      setRecycleBinSelectedPaths((previous) => previous.filter((path) => verifiedPaths.has(path)));
+      setRecycleBinChecking(false);
+    });
+    return () => { active = false; };
+  }, [data.recycleBin, loaded, showRecycleBin]);
   const saveSettings = useCallback((settings: LibrarySettings) => {
     setData((previous) => {
       const next = { ...previous, settings };
@@ -2144,6 +2246,40 @@ export default function HomeScreen() {
     const metadata = metadataByVideoId[video.id];
     return [video.id, metadata ? { ...video, ...metadata } : video] as const;
   })), [metadataByVideoId, videos]);
+  const folderFinishCounts = useMemo(() => {
+    const counts = new Map<string, FolderVideoFinishCount>();
+    const finishedHistory = { playedAt: data.playedAt, progress: data.progress, marks: data.marks };
+    const getCount = (key: string) => {
+      let count = counts.get(key);
+      if (!count) {
+        count = { directTotal: 0, directFinished: 0, subtreeTotal: 0, subtreeFinished: 0 };
+        counts.set(key, count);
+      }
+      return count;
+    };
+    for (const video of sortedVideos) {
+      const key = videoFolderKey(video);
+      const finished = isPlayHistoryVideoFinished(playHistoryVideos.get(video.id) ?? video, finishedHistory);
+      const direct = getCount(key);
+      direct.directTotal += 1;
+      if (finished) direct.directFinished += 1;
+      if (!key.startsWith("/")) {
+        direct.subtreeTotal += 1;
+        if (finished) direct.subtreeFinished += 1;
+        continue;
+      }
+      let ancestor = key;
+      while (ancestor && ancestor !== "/") {
+        const subtree = getCount(ancestor);
+        subtree.subtreeTotal += 1;
+        if (finished) subtree.subtreeFinished += 1;
+        const separator = ancestor.lastIndexOf("/");
+        if (separator <= 0) break;
+        ancestor = ancestor.slice(0, separator);
+      }
+    }
+    return counts;
+  }, [data.marks, data.playedAt, data.progress, playHistoryVideos, sortedVideos]);
   const lastPlayedUnfinishedVideoId = findLastPlayedUnfinishedVideoId(playHistoryVideos, data);
   const current = currentFolder === null ? undefined : folders.find((folder) => folderEntryKey(folder) === currentFolder);
   const visibleVideoIds = useMemo(() => new Set(sortedVideos.map((video) => video.id)), [sortedVideos]);
@@ -2263,9 +2399,16 @@ export default function HomeScreen() {
     return true;
   }, [browsePath, folderMode]);
   useEffect(() => {
-    const subscription = BackHandler.addEventListener("hardwareBackPress", () => goBackFolders());
+    const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
+      if (showRecycleBin) {
+        if (recycleBinConfirm) setRecycleBinConfirm(null);
+        else setShowRecycleBin(false);
+        return true;
+      }
+      return goBackFolders();
+    });
     return () => subscription.remove();
-  }, [goBackFolders]);
+  }, [goBackFolders, recycleBinConfirm, showRecycleBin]);
 
   const sortDiagnostics = useMemo(() => {
     const items: { label: string; value: string }[] = folderMode
@@ -2528,26 +2671,107 @@ export default function HomeScreen() {
     const deletedIds = new Set<string>();
     const deletedPaths = new Set<string>();
     const failedIds = new Set<string>();
-    const nativePathForVideo = (video: PlayerVideo) => {
-      const path = realVideoPath(video);
-      return path && path.startsWith("/") && video.uri.startsWith("file://") && video.folderPath
-        ? canonicalFolderKey(path)
-        : undefined;
-    };
+    const binnedEntries: RecycleBinEntry[] = [];
+    const recycleEnabled = data.settings.recycleBin;
     try {
       const nativeItems = deleteTargets.filter((video) => nativePathForVideo(video) !== undefined);
-      const nativePaths = Array.from(new Set(nativeItems.map((video) => nativePathForVideo(video)!)));
-      if (nativePaths.length) {
-        try {
-          const result = await deleteEntries(nativePaths);
-          const removedPaths = new Set(result.deleted.map(canonicalFolderKey));
-          for (const video of nativeItems) {
-            const path = nativePathForVideo(video)!;
-            if (removedPaths.has(path)) { deletedIds.add(video.id); deletedPaths.add(path); }
-            else failedIds.add(video.id);
+      if (recycleEnabled && nativeItems.length) {
+        const groups = new Map<string, Map<string, PlayerVideo[]>>();
+        const roots = await getAllFilesStorageRoots();
+        for (const video of nativeItems) {
+          const sourcePath = nativePathForVideo(video)!;
+          const volumeRoot = storageVolumeRootForPath(sourcePath, roots);
+          if (!volumeRoot) {
+            failedIds.add(video.id);
+            continue;
           }
-        } catch {
-          for (const video of nativeItems) failedIds.add(video.id);
+          const group = groups.get(volumeRoot) ?? new Map<string, PlayerVideo[]>();
+          const itemsForPath = group.get(sourcePath) ?? [];
+          itemsForPath.push(video);
+          group.set(sourcePath, itemsForPath);
+          groups.set(volumeRoot, group);
+        }
+        transferActiveRef.current = groups.size > 0;
+        for (const [volumeRoot, itemsByPath] of groups) {
+          const sources = Array.from(itemsByPath.keys());
+          let recyclePath: string;
+          try {
+            const requestedPath = `${volumeRoot.replace(/\/$/, "")}/${RECYCLE_BIN_DIRECTORY_NAME}`;
+            const created = await createFolder(volumeRoot, RECYCLE_BIN_DIRECTORY_NAME);
+            if (!created.success && created.error !== "exists") throw new Error("Could not create the recycle bin folder");
+            recyclePath = canonicalFolderKey(created.success ? created.path : requestedPath);
+            const directoryInfo = await FileSystem.getInfoAsync(transferFileUri(recyclePath));
+            if (!directoryInfo.exists || !directoryInfo.isDirectory) throw new Error("The recycle bin path is not a folder");
+            await FileSystem.writeAsStringAsync(transferFileUri(`${recyclePath}/.nomedia`), "", { encoding: FileSystem.EncodingType.UTF8 });
+          } catch {
+            for (const items of itemsByPath.values()) for (const video of items) failedIds.add(video.id);
+            continue;
+          }
+
+          const operationId = createTransferOperationId();
+          let removeProgressListener = () => {};
+          try {
+            setTransferCancelPending(false);
+            removeProgressListener = addTransferProgressListener((event) => {
+              if (event.operationId !== operationId || !event.copyFallback) return;
+              setTransferProgress({ ...event, mode: "move", unsupportedCount: 0 });
+            });
+            const result = await transferEntries(operationId, sources, recyclePath, "move", "keepBoth");
+            const movedBySource = new Map(result.done.map((item) => [canonicalFolderKey(item.source), canonicalFolderKey(item.destination)]));
+            for (const [sourcePath, items] of itemsByPath) {
+              const binnedPath = movedBySource.get(sourcePath);
+              if (!binnedPath) {
+                for (const video of items) failedIds.add(video.id);
+                continue;
+              }
+              deletedPaths.add(sourcePath);
+              for (const video of items) {
+                deletedIds.add(video.id);
+                let size = video.fileSize ?? 0;
+                try {
+                  const fileInfo = await FileSystem.getInfoAsync(transferFileUri(binnedPath));
+                  if (fileInfo.exists && typeof fileInfo.size === "number") size = fileInfo.size;
+                } catch { /* Preserve the library's known size if the moved file cannot be statted. */ }
+                const originalPath = nativePathForVideo(video) ?? sourcePath;
+                binnedEntries.push({
+                  id: video.id,
+                  binnedPath,
+                  originalPath,
+                  originalName: video.filename,
+                  size,
+                  deletedAt: getRecycleBinDeletedAt(),
+                  volumeRoot,
+                  history: {
+                    progress: data.progress[video.id] ?? data.progress[originalPath],
+                    playedAt: data.playedAt[video.id] ?? data.playedAt[originalPath],
+                    mark: data.marks[video.id] ?? data.marks[originalPath],
+                    automaticNew: data.autoNewIds.includes(video.id) || data.autoNewIds.includes(originalPath),
+                  },
+                });
+              }
+            }
+          } catch {
+            for (const items of itemsByPath.values()) for (const video of items) failedIds.add(video.id);
+          } finally {
+            removeProgressListener();
+            setTransferProgress(null);
+            setTransferCancelPending(false);
+          }
+        }
+      } else if (!recycleEnabled) {
+        const nativePaths = Array.from(new Set(nativeItems.map((video) => nativePathForVideo(video)!)));
+        if (nativePaths.length) {
+          try {
+            const result = await deleteEntries(nativePaths);
+            const removedPaths = new Set(result.deleted.map(canonicalFolderKey));
+            for (const video of nativeItems) {
+              const path = nativePathForVideo(video)!;
+              if (removedPaths.has(path)) { deletedIds.add(video.id); deletedPaths.add(path); }
+              else failedIds.add(video.id);
+            }
+          } catch {
+            for (const video of nativeItems) failedIds.add(video.id);
+          }
         }
       }
 
@@ -2601,7 +2825,10 @@ export default function HomeScreen() {
           const path = realVideoPath(video);
           if (path) historyIds.add(canonicalFolderKey(path));
         }
-        const nextData = removeVideoHistoryEntries(data, Array.from(historyIds));
+        const dataWithRecycleEntries = recycleEnabled && binnedEntries.length
+          ? { ...data, recycleBin: [...data.recycleBin, ...binnedEntries] }
+          : data;
+        const nextData = removeVideoHistoryEntries(dataWithRecycleEntries, Array.from(historyIds));
         const nextVideos = videosRef.current.filter((video) => !wasDeleted(video));
         const nextFolders = foldersRef.current
           .map((folder) => ({ ...folder, videos: folder.videos.filter((video) => !wasDeleted(video)) }))
@@ -2640,13 +2867,23 @@ export default function HomeScreen() {
       const deletedCount = successfulTargets.length;
       setSelectedIds(failedSelectionIds);
       setDeleteTargets([]);
-      setNotice(deletedCount === 0
-        ? "Couldn't delete the selected videos"
-        : `Deleted ${deletedCount} video${deletedCount === 1 ? "" : "s"}${failedSelectionIds.length ? `, ${failedSelectionIds.length} failed` : ""}`);
+      if (recycleEnabled) {
+        const permanentlyDeletedCount = Math.max(0, deletedCount - binnedEntries.length);
+        let summary = `Moved ${binnedEntries.length} video${binnedEntries.length === 1 ? "" : "s"} to the recycle bin`;
+        if (permanentlyDeletedCount) summary += `, deleted ${permanentlyDeletedCount} permanently`;
+        if (failedSelectionIds.length) summary += `, ${failedSelectionIds.length} failed`;
+        setNotice(summary);
+      } else {
+        setNotice(deletedCount === 0
+          ? "Couldn't delete the selected videos"
+          : `Deleted ${deletedCount} video${deletedCount === 1 ? "" : "s"}${failedSelectionIds.length ? `, ${failedSelectionIds.length} failed` : ""}`);
+      }
     } catch {
       setNotice("Couldn't delete the selected videos");
     } finally {
       deleteActiveRef.current = false;
+      transferActiveRef.current = false;
+      setTransferProgress(null);
       setDeleteBusy(false);
     }
   };
@@ -2845,6 +3082,121 @@ export default function HomeScreen() {
     setSelectedExtensions([]);
   };
   const restoreDefaultExtensions = () => Alert.alert("Restore default extensions?", "Your custom extension list will be replaced with the default video extensions.", [{ text: "Cancel", style: "cancel" }, { text: "Restore", onPress: () => { updateExtensionsImmediately([...STANDARD_EXTENSIONS]); setSelectedExtensions([]); } }]);
+  const openRecycleBin = () => {
+    setShowSettings(false);
+    setRecycleBinSelectedPaths([]);
+    recycleBinLongPressPathsRef.current.clear();
+    setRecycleBinNotice("");
+    setRecycleBinConfirm(null);
+    setRecycleBinChecking(true);
+    setRecycleBinNow(getRecycleBinDeletedAt());
+    setShowRecycleBin(true);
+  };
+  const closeRecycleBin = () => {
+    if (recycleBinBusy) return;
+    setRecycleBinConfirm(null);
+    setShowRecycleBin(false);
+    setRecycleBinSelectedPaths([]);
+    recycleBinLongPressPathsRef.current.clear();
+  };
+  const toggleRecycleBinSelection = (path: string) => setRecycleBinSelectedPaths((current) => current.includes(path) ? current.filter((item) => item !== path) : [...current, path]);
+  const updateRecycleBinRecords = (removedPaths: Set<string>) => {
+    setData((previous) => {
+      const recycleBin = previous.recycleBin.filter((entry) => !removedPaths.has(entry.binnedPath));
+      if (recycleBin.length === previous.recycleBin.length) return previous;
+      const next = { ...previous, recycleBin };
+      void saveLocalData(next);
+      return next;
+    });
+    setRecycleBinSelectedPaths((previous) => previous.filter((path) => !removedPaths.has(path)));
+  };
+  const restoreSelectedRecycleBinEntries = async () => {
+    const selected = data.recycleBin.filter((entry) => recycleBinSelectedPaths.includes(entry.binnedPath));
+    if (!selected.length || recycleBinBusy || recycleBinChecking || busy) return;
+    setRecycleBinBusy(true);
+    setRecycleBinNotice("");
+    try {
+      const prepared: { entry: RecycleBinEntry; folder: string }[] = [];
+      for (const entry of selected) {
+        const folder = await ensureRecycleRestoreFolder(entry.volumeRoot, parentDirectoryPath(entry.originalPath));
+        if (folder) prepared.push({ entry, folder });
+      }
+      const groups = new Map<string, { entry: RecycleBinEntry; folder: string }[]>();
+      for (const item of prepared) {
+        const group = groups.get(item.folder) ?? [];
+        group.push(item);
+        groups.set(item.folder, group);
+      }
+      const restored: { entry: RecycleBinEntry; path: string }[] = [];
+      for (const [folder, items] of groups) {
+        const sourceToEntry = new Map(items.map((item) => [canonicalFolderKey(item.entry.binnedPath), item.entry]));
+        const operationId = createTransferOperationId();
+        try {
+          const result = await transferEntries(operationId, items.map((item) => item.entry.binnedPath), folder, "move", "keepBoth");
+          for (const moved of result.done) {
+            const entry = sourceToEntry.get(canonicalFolderKey(moved.source));
+            if (entry) restored.push({ entry, path: canonicalFolderKey(moved.destination) });
+          }
+        } catch { /* Any item not reported as moved remains in the bin. */ }
+      }
+      const restoredBinnedPaths = new Set(restored.map((item) => item.entry.binnedPath));
+      const restoredIds = restored.flatMap(({ entry, path }) => [entry.id, canonicalFolderKey(entry.originalPath), canonicalFolderKey(entry.binnedPath), path]);
+      if (restored.length) {
+        setData((previous) => {
+          const recycleBin = previous.recycleBin.filter((entry) => !restoredBinnedPaths.has(entry.binnedPath));
+          const base = removeVideoHistoryEntries({ ...previous, recycleBin }, restoredIds);
+          const progress = { ...base.progress };
+          const playedAt = { ...base.playedAt };
+          const marks = { ...base.marks };
+          const autoNewIds = new Set(base.autoNewIds);
+          for (const { entry, path } of restored) {
+            if (entry.history.progress !== undefined) progress[path] = entry.history.progress;
+            if (entry.history.playedAt !== undefined) playedAt[path] = entry.history.playedAt;
+            if (entry.history.mark !== undefined) marks[path] = entry.history.mark;
+            if (entry.history.automaticNew) autoNewIds.add(path);
+          }
+          const next = { ...base, progress, playedAt, marks, autoNewIds: Array.from(autoNewIds) };
+          void saveLocalData(next);
+          return next;
+        });
+      }
+      const failedCount = selected.length - restored.length;
+      setRecycleBinSelectedPaths(selected.filter((entry) => !restoredBinnedPaths.has(entry.binnedPath)).map((entry) => entry.binnedPath));
+      const renamedCount = restored.filter(({ entry, path }) => path.split("/").pop() !== entry.originalName).length;
+      let message = `Restored ${restored.length} ${restored.length === 1 ? "video" : "videos"}`;
+      if (failedCount) message += `, ${failedCount} failed`;
+      if (renamedCount) message += `, ${renamedCount} renamed`;
+      message += ". Library refresh ran.";
+      await scan(false, message);
+      setRecycleBinNotice(message);
+    } catch {
+      const message = "Could not restore the selected videos.";
+      setRecycleBinNotice(message);
+      setNotice(message);
+    } finally {
+      setRecycleBinBusy(false);
+    }
+  };
+  const deleteRecycleBinEntries = async (records: RecycleBinEntry[]) => {
+    if (!records.length || recycleBinBusy || recycleBinChecking || busy) return;
+    setRecycleBinBusy(true);
+    setRecycleBinNotice("");
+    try {
+      const uniquePaths = Array.from(new Set(records.map((entry) => entry.binnedPath)));
+      const result = await deleteEntries(uniquePaths);
+      const deletedPaths = new Set(result.deleted.map(canonicalFolderKey));
+      const removedPaths = new Set(records.filter((entry) => deletedPaths.has(canonicalFolderKey(entry.binnedPath))).map((entry) => entry.binnedPath));
+      updateRecycleBinRecords(removedPaths);
+      const failedCount = records.length - removedPaths.size;
+      const deletedCount = removedPaths.size;
+      setRecycleBinNotice(`${deletedCount} ${deletedCount === 1 ? "video" : "videos"} deleted permanently${failedCount ? `, ${failedCount} failed` : ""}.`);
+    } catch {
+      setRecycleBinNotice("Couldn't delete the selected files. They remain in the recycle bin.");
+    } finally {
+      setRecycleBinBusy(false);
+      setRecycleBinConfirm(null);
+    }
+  };
 
   const exportSettings = async () => {
     try {
@@ -2903,13 +3255,13 @@ export default function HomeScreen() {
       key={`folders-${data.settings.layout}`} data={folderMode && !browsePath ? sortFolderRows(storageRoots) : sortFolderRows(visibleFolders)} keyExtractor={(item) => item.id} numColumns={data.settings.layout === "grid" ? 2 : 1}
       contentContainerStyle={[styles.listContent, pathBarVisible ? { paddingBottom: pathBarListPaddingBottom } : null, styles.listFill, !visibleFolders.length && styles.emptyList]} columnWrapperStyle={data.settings.layout === "grid" ? styles.gridRow : undefined}
       refreshControl={<RefreshControl refreshing={busy} onRefresh={() => void scan(false)} tintColor={C.blue} progressBackgroundColor={C.surface} />}
-      renderItem={({ item }) => <FolderCard folder={item} layout={data.settings.layout} lexendLoaded={lexendLoaded} lastPlayed={item.videos.some((video) => data.lastPlayedByFolder[video.albumId ?? "device"] === video.id)} titleColor={folderMode ? item.videos.some((video) => video.id === lastPlayedUnfinishedVideoId) ? C.blue : C.text : data.settings.mode === "all" ? item.videos.some((video) => video.id === lastPlayedUnfinishedVideoId) ? C.blue : C.text : undefined} unplayed={item.videos.filter((video) => isNewVideo(video, data)).length} onPress={() => folderMode ? setBrowsePath(item.path ?? null) : openFolder(item)} />}
+      renderItem={({ item }) => <FolderCard folder={item} layout={data.settings.layout} lexendLoaded={lexendLoaded} lastPlayed={item.videos.some((video) => data.lastPlayedByFolder[video.albumId ?? "device"] === video.id)} titleColor={folderMode ? item.videos.some((video) => video.id === lastPlayedUnfinishedVideoId) ? C.blue : C.text : data.settings.mode === "all" ? item.videos.some((video) => video.id === lastPlayedUnfinishedVideoId) ? C.blue : C.text : undefined} listTitleColor={folderListTitleColor(item, folderFinishCounts, folderMode, folderMode ? item.videos.some((video) => video.id === lastPlayedUnfinishedVideoId) : data.settings.mode === "all" && item.videos.some((video) => video.id === lastPlayedUnfinishedVideoId))} unplayed={item.videos.filter((video) => isNewVideo(video, data)).length} onPress={() => folderMode ? setBrowsePath(item.path ?? null) : openFolder(item)} />}
       ListEmptyComponent={<EmptyResults title="No video folders" detail="Folders appear when Android's media library contains videos." />}
     /> : <FlatList
       key={`videos-${data.settings.layout}`} data={folderMode && browsePath ? directBrowseVideos : folderVideos} keyExtractor={(item) => item.id} numColumns={data.settings.layout === "grid" ? 2 : 1}
       contentContainerStyle={[styles.listContent, pathBarVisible ? { paddingBottom: pathBarListPaddingBottom } : null, styles.listFill, !(folderMode && browsePath ? directBrowseVideos.length || browseChildren.length : folderVideos.length) && styles.emptyList]} columnWrapperStyle={data.settings.layout === "grid" ? styles.gridRow : undefined}
       refreshControl={<RefreshControl refreshing={busy} onRefresh={() => void scan(false)} tintColor={C.blue} progressBackgroundColor={C.surface} />}
-      ListHeaderComponent={folderMode && browsePath && (browseChildren.length > 0 || directBrowseVideos.length > 0) ? <View>{browseChildren.length ? <><Text style={data.settings.layout === "list" ? listSectionHeaderStyle : [styles.folderVideosLabel, { marginTop: 0 }]}>Folders</Text>{sortFolderRows(browseChildren).map((folder) => <FolderCard key={folder.id} folder={folder} layout={data.settings.layout} lexendLoaded={lexendLoaded} lastPlayed={folder.videos.some((video) => data.lastPlayedByFolder[video.albumId ?? "device"] === video.id)} titleColor={folder.videos.some((video) => video.id === lastPlayedUnfinishedInBrowse) ? C.blue : C.text} unplayed={folder.videos.filter((video) => isNewVideo(video, data)).length} onPress={() => setBrowsePath(folder.path ?? null)} />)}</> : null}{directBrowseVideos.length ? <Text style={data.settings.layout === "list" ? listSectionHeaderStyle : [styles.folderVideosLabel, !browseChildren.length && { marginTop: 0 }]}>Videos</Text> : null}</View> : currentFolder !== null ? <View>{data.settings.mode === "folders" && openedChildFolders.length ? <><Text style={data.settings.layout === "list" ? listSectionHeaderStyle : styles.folderVideosLabel}>Folders</Text>{openedChildFolders.map((folder) => <FolderCard key={folder.id} folder={folder} layout={data.settings.layout} lexendLoaded={lexendLoaded} lastPlayed={folder.videos.some((video) => data.lastPlayedByFolder[video.albumId ?? "device"] === video.id)} unplayed={folder.videos.filter((video) => isNewVideo(video, data)).length} onPress={() => openFolder(folder)} />)}</> : null}<Text style={data.settings.layout === "list" ? listSectionHeaderStyle : styles.folderVideosLabel}>Videos</Text></View> : undefined}
+      ListHeaderComponent={folderMode && browsePath && (browseChildren.length > 0 || directBrowseVideos.length > 0) ? <View>{browseChildren.length ? <><Text style={data.settings.layout === "list" ? listSectionHeaderStyle : [styles.folderVideosLabel, { marginTop: 0 }]}>Folders</Text>{sortFolderRows(browseChildren).map((folder) => <FolderCard key={folder.id} folder={folder} layout={data.settings.layout} lexendLoaded={lexendLoaded} lastPlayed={folder.videos.some((video) => data.lastPlayedByFolder[video.albumId ?? "device"] === video.id)} titleColor={folder.videos.some((video) => video.id === lastPlayedUnfinishedInBrowse) ? C.blue : C.text} listTitleColor={folderListTitleColor(folder, folderFinishCounts, true, folder.videos.some((video) => video.id === lastPlayedUnfinishedInBrowse))} unplayed={folder.videos.filter((video) => isNewVideo(video, data)).length} onPress={() => setBrowsePath(folder.path ?? null)} />)}</> : null}{directBrowseVideos.length ? <Text style={data.settings.layout === "list" ? listSectionHeaderStyle : [styles.folderVideosLabel, !browseChildren.length && { marginTop: 0 }]}>Videos</Text> : null}</View> : currentFolder !== null ? <View>{data.settings.mode === "folders" && openedChildFolders.length ? <><Text style={data.settings.layout === "list" ? listSectionHeaderStyle : styles.folderVideosLabel}>Folders</Text>{openedChildFolders.map((folder) => <FolderCard key={folder.id} folder={folder} layout={data.settings.layout} lexendLoaded={lexendLoaded} lastPlayed={folder.videos.some((video) => data.lastPlayedByFolder[video.albumId ?? "device"] === video.id)} listTitleColor={folderListTitleColor(folder, folderFinishCounts, true, folder.videos.some((video) => data.lastPlayedByFolder[video.albumId ?? "device"] === video.id))} unplayed={folder.videos.filter((video) => isNewVideo(video, data)).length} onPress={() => openFolder(folder)} />)}</> : null}<Text style={data.settings.layout === "list" ? listSectionHeaderStyle : styles.folderVideosLabel}>Videos</Text></View> : undefined}
       renderItem={({ item }) => <VideoCard video={item} layout={data.settings.layout} settings={data.settings} lexendLoaded={lexendLoaded} isNew={isNewVideo(item, data)} playedAt={data.playedAt[item.id]} progress={data.progress[item.id]} mark={data.marks[item.id]} selected={selectedIds.includes(item.id)} lastPlayed={data.lastPlayedByFolder[item.albumId ?? "device"] === item.id} titleColor={data.settings.mode === "files" && currentFolder === null ? isPlayHistoryVideoFinished(item, data) ? C.secondary : lastPlayedUnfinishedVideoId === item.id ? C.blue : C.text : data.settings.mode === "all" && currentFolder !== null ? isPlayHistoryVideoFinished(item, data) ? C.secondary : lastPlayedUnfinishedInCurrentFolder === item.id ? C.blue : C.text : folderMode && browsePath ? isPlayHistoryVideoFinished(item, data) ? C.secondary : lastPlayedUnfinishedInBrowse === item.id ? C.blue : C.text : undefined} onLongPress={() => toggleSelection(item)} onMetadata={receiveVideoMetadata} onPress={() => { if (selectedIds.length) { toggleSelection(item); return; } setPlayerPlaylist([...visiblePlaybackVideos]); setPlayerComponentKey(item.id); resetPlayerPipSignals(); setSelectedVideo(item); }} /> }
       ListEmptyComponent={folderMode && browsePath && browseChildren.length ? undefined : currentFolder !== null ? <EmptyResults title="No videos found in this folder" detail={`Looked for folder key: ${currentFolder}. ${folderEmptyReason}`} /> : folderMode && browsePath ? undefined : <EmptyResults title="No videos here" detail="Try another folder or scan the device again." action="Scan again" onAction={() => void scan()} />}
     />}
@@ -2934,11 +3286,13 @@ export default function HomeScreen() {
 
     <Modal visible={deleteTargets.length > 0} transparent animationType="fade" onRequestClose={closeDeleteConfirmation} statusBarTranslucent>
       <View style={styles.transferModalBackdrop}><View style={styles.transferDialog}>
-        <Text style={styles.transferDialogTitle}>{deleteTargets.length === 1 ? `Delete "${fileNameWithoutFinalExtension(deleteTargets[0].filename)}"?` : `Delete ${deleteTargets.length} videos?`}</Text>
-        <Text style={styles.transferDialogCopy}>The files will be permanently deleted from this device. This can&apos;t be undone.</Text>
+        <Text style={styles.transferDialogTitle}>{data.settings.recycleBin ? "Move to recycle bin?" : deleteTargets.length === 1 ? `Delete "${fileNameWithoutFinalExtension(deleteTargets[0].filename)}"?` : `Delete ${deleteTargets.length} videos?`}</Text>
+        <Text style={styles.transferDialogCopy}>{data.settings.recycleBin
+          ? `${deleteTargets.length === 1 ? `"${fileNameWithoutFinalExtension(deleteTargets[0].filename)}" will be moved to the recycle bin.` : "The videos will be moved to the recycle bin."}${deleteTargets.filter((video) => nativePathForVideo(video) === undefined).length ? ` ${deleteTargets.filter((video) => nativePathForVideo(video) === undefined).length} of them can't be moved to the recycle bin and will be deleted permanently.` : ""}`
+          : "The files will be permanently deleted from this device. This can't be undone."}</Text>
         <View style={{ flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 24, marginTop: 20 }}>
           <Pressable disabled={deleteBusy} onPress={closeDeleteConfirmation}><Text style={{ color: C.blue, fontSize: 13, fontWeight: "700", letterSpacing: 0.4, opacity: deleteBusy ? 0.55 : 1 }}>CANCEL</Text></Pressable>
-          <Pressable disabled={deleteBusy} onPress={() => { void performDelete(); }}><Text style={{ color: C.red, fontSize: 13, fontWeight: "700", letterSpacing: 0.4, opacity: deleteBusy ? 0.55 : 1 }}>{deleteBusy ? "DELETING…" : "DELETE"}</Text></Pressable>
+          <Pressable disabled={deleteBusy} onPress={() => { void performDelete(); }}><Text style={{ color: data.settings.recycleBin ? C.blue : C.red, fontSize: 13, fontWeight: "700", letterSpacing: 0.4, opacity: deleteBusy ? 0.55 : 1 }}>{deleteBusy ? data.settings.recycleBin ? "MOVING…" : "DELETING…" : data.settings.recycleBin ? "MOVE TO BIN" : "DELETE"}</Text></Pressable>
         </View>
       </View></View>
     </Modal>
@@ -3037,6 +3391,8 @@ export default function HomeScreen() {
     <Modal visible={showSettings} animationType="slide" onRequestClose={() => setShowSettings(false)} statusBarTranslucent><SafeAreaView style={styles.modalScreen} edges={["top", "bottom"]}>
       <View style={styles.modalHeader}><Text style={styles.modalTitle}>Settings</Text><Pressable onPress={() => setShowSettings(false)}><Ionicons name="close" size={22} color={C.secondary} /></Pressable></View>
       <ScrollView contentContainerStyle={styles.modalContent}><SectionTitle>Storage access</SectionTitle><Text style={styles.rowDetail}>{allFilesGranted ? "All files access is granted. The direct scan can search exposed internal, SD-card and USB storage paths." : "All files access is not granted. Device scanning will use Android’s media index and saved folder grants."}</Text>{Platform.OS === "android" && Number(Platform.Version) >= 30 ? <Pressable style={styles.transferCard} onPress={() => { void openAllFilesAccessSettings(); }}><View style={{ flex: 1 }}><Text style={styles.rowTitle}>{allFilesGranted ? "Review All files access" : "Allow All files access"}</Text><Text style={styles.rowDetail}>Opens Android Settings. Return here to refresh the permission status.</Text></View><Ionicons name="chevron-forward" size={18} color={C.blue} /></Pressable> : Platform.OS === "android" ? <Text style={styles.rowDetail}>Direct All files access requires Android 11 or later.</Text> : null}
+        <ToggleRow label="Recycle bin" detail="Deleted videos are moved to the recycle bin instead of being deleted permanently." value={draft.recycleBin} onPress={() => setDraft((value) => ({ ...value, recycleBin: !value.recycleBin }))} />
+        <Pressable accessibilityRole="button" onPress={openRecycleBin} style={styles.transferCard}><View style={{ flex: 1 }}><Text style={styles.rowTitle}>Recycle bin</Text><Text style={styles.rowDetail}>{data.recycleBin.length ? `${data.recycleBin.length} ${data.recycleBin.length === 1 ? "video" : "videos"} · ${formatRecycleBinSize(data.recycleBin.reduce((total, entry) => total + Math.max(0, entry.size), 0))}` : "Empty"}</Text></View><Ionicons name="chevron-forward" size={18} color={C.blue} /></Pressable>
         <Pressable style={styles.transferCard} onPress={() => { setShowSettings(false); setTimeout(() => { void scan(true, "Rescanning the library because you requested it."); }, 0); }}><View style={styles.transferIcon}><Ionicons name="refresh-outline" size={21} color={C.blue} /></View><View style={{ flex: 1 }}><Text style={styles.rowTitle}>Rescan now</Text><Text style={styles.rowDetail}>Refresh the saved library from accessible storage.</Text></View><Ionicons name="chevron-forward" size={18} color={C.blue} /></Pressable>
         <Pressable style={styles.transferCard} onPress={openExtensionRegistry}><View style={{ flex: 1 }}><Text style={styles.rowTitle}>File extensions</Text><Text style={styles.rowDetail}>Select file extensions for folder scanning.</Text></View><Ionicons name="chevron-forward" size={18} color={C.blue} /></Pressable>
         <View style={styles.settingsSectionHeader}><SectionTitle>Granted folders</SectionTitle><Pressable style={styles.outlineButton} onPress={() => void scanFolder()} disabled={busy}><Text style={styles.outlineText}>Add folder</Text></Pressable></View>
@@ -3064,6 +3420,14 @@ export default function HomeScreen() {
       </SafeAreaView>
     </Modal>
     </SafeAreaView>
+    {showRecycleBin ? <SafeAreaView style={[styles.registryScreen, styles.recycleBinOverlay]} edges={["top", "left", "right", "bottom"]}>
+      <View style={styles.recycleBinHeader}><Pressable accessibilityRole="button" accessibilityLabel="Back" onPress={closeRecycleBin} style={styles.registryBack}><Ionicons name="arrow-back" size={23} color={C.text} /></Pressable><Text numberOfLines={1} style={[styles.registryTitle, { flex: 1 }]}>Recycle bin</Text><Pressable accessibilityRole="button" accessibilityLabel="Empty bin" disabled={!data.recycleBin.length || recycleBinBusy || recycleBinChecking} onPress={() => setRecycleBinConfirm("all")}><Text style={[styles.recycleBinHeaderAction, (!data.recycleBin.length || recycleBinBusy || recycleBinChecking) && styles.recycleBinDisabled]}>EMPTY BIN</Text></Pressable></View>
+      {recycleBinNotice ? <Text style={styles.recycleBinNotice}>{recycleBinNotice}</Text> : null}
+      {recycleBinChecking ? <View style={styles.recycleBinEmpty}><ActivityIndicator color={C.blue} /></View> : data.recycleBin.length ? <FlatList data={[...data.recycleBin].sort((a, b) => b.deletedAt - a.deletedAt)} keyExtractor={(entry) => entry.binnedPath} contentContainerStyle={[styles.recycleBinList, recycleBinSelectedPaths.length > 0 && styles.recycleBinListSelected]} renderItem={({ item }) => { const selected = recycleBinSelectedPaths.includes(item.binnedPath); return <View style={[styles.recycleBinRow, selected && styles.recycleBinRowSelected]}><Pressable accessibilityRole="button" accessibilityState={{ selected }} onPress={() => { if (recycleBinLongPressPathsRef.current.delete(item.binnedPath)) return; toggleRecycleBinSelection(item.binnedPath); }} onLongPress={() => { recycleBinLongPressPathsRef.current.add(item.binnedPath); toggleRecycleBinSelection(item.binnedPath); }} onPressOut={() => { if (recycleBinLongPressPathsRef.current.has(item.binnedPath)) setTimeout(() => recycleBinLongPressPathsRef.current.delete(item.binnedPath), 0); }} delayLongPress={380} style={styles.recycleBinRowMain}><View style={styles.recycleBinThumbnail}><Ionicons name="film-outline" size={29} color="#B8B8BD" /></View><View style={styles.recycleBinTextBlock}><Text numberOfLines={1} style={[styles.recycleBinTitle, lexendLoaded ? videoListStyles.regularFont : null]}>{fileNameWithoutFinalExtension(item.originalName)}</Text><Text numberOfLines={1} style={[styles.recycleBinDeleted, lexendLoaded ? videoListStyles.regularFont : null]}>Deleted {relativePlayed(item.deletedAt, recycleBinNow)}</Text><Text numberOfLines={1} style={[styles.recycleBinSize, lexendLoaded ? videoListStyles.regularFont : null]}>{item.size > 0 ? formatRecycleBinSize(item.size) : "— MB"}</Text><Text numberOfLines={1} ellipsizeMode="head" style={[styles.recycleBinPath, lexendLoaded ? videoListStyles.regularFont : null]}>{parentDirectoryPath(item.originalPath)}</Text></View></Pressable><Pressable accessibilityRole="button" accessibilityLabel={`${selected ? "Deselect" : "Select"} ${item.originalName}`} accessibilityState={{ selected }} onPress={() => toggleRecycleBinSelection(item.binnedPath)} style={styles.recycleBinKebab}><MCI name="dots-vertical" size={24} color={selected ? C.blue : C.secondary} /></Pressable></View>; }} /> : <View style={styles.recycleBinEmpty}><Text style={styles.registryEmpty}>The recycle bin is empty</Text></View>}
+      {recycleBinSelectedPaths.length > 0 ? <View style={styles.recycleBinBottomBar}><View style={styles.recycleBinActions}><Pressable accessibilityRole="button" accessibilityLabel="Select all" disabled={recycleBinBusy || recycleBinChecking} onPress={() => setRecycleBinSelectedPaths(data.recycleBin.map((entry) => entry.binnedPath))} style={styles.recycleBinActionButton}><Ionicons name="checkbox-outline" size={23} color={C.text} /></Pressable><Pressable accessibilityRole="button" accessibilityLabel="Restore" disabled={recycleBinBusy || recycleBinChecking || busy} onPress={() => void restoreSelectedRecycleBinEntries()} style={styles.recycleBinActionButton}><MCI name="restore" size={23} color={C.text} /></Pressable><Pressable accessibilityRole="button" accessibilityLabel="Delete forever" disabled={recycleBinBusy || recycleBinChecking || busy} onPress={() => setRecycleBinConfirm("selected")} style={styles.recycleBinActionButton}><Ionicons name="trash-outline" size={23} color={C.red} /></Pressable><Pressable accessibilityRole="button" accessibilityLabel="Clear selection" onPress={() => setRecycleBinSelectedPaths([])} style={styles.recycleBinActionButton}><Ionicons name="close" size={23} color={C.text} /></Pressable></View><Text style={styles.bottomCount}>{recycleBinSelectedPaths.length} selected</Text></View> : null}
+      {recycleBinBusy ? <View pointerEvents="none" style={styles.recycleBinBusyOverlay}><ActivityIndicator color={C.blue} /></View> : null}
+      {recycleBinConfirm ? <View style={styles.recycleBinConfirmBackdrop}><Pressable style={StyleSheet.absoluteFill} onPress={() => setRecycleBinConfirm(null)} /><View style={styles.registryDialog}><Text style={styles.registryDialogTitle}>{recycleBinConfirm === "all" ? "Permanently delete everything in the recycle bin? This can't be undone." : `Delete ${recycleBinSelectedPaths.length} ${recycleBinSelectedPaths.length === 1 ? "video" : "videos"} permanently? This can't be undone.`}</Text><View style={styles.recycleBinConfirmActions}><Pressable onPress={() => setRecycleBinConfirm(null)}><Text style={styles.recycleBinCancel}>Cancel</Text></Pressable><Pressable onPress={() => { const targets = recycleBinConfirm === "all" ? data.recycleBin : data.recycleBin.filter((entry) => recycleBinSelectedPaths.includes(entry.binnedPath)); void deleteRecycleBinEntries(targets); }}><Text style={styles.recycleBinDelete}>DELETE</Text></Pressable></View></View></View> : null}
+    </SafeAreaView> : null}
     {selectedVideo ? <PlayerModal key={playerComponentKey ?? selectedVideo.id} video={selectedVideo} resumeAt={data.progress[selectedVideo.id] ?? 0} playlist={playerPlaylist} playerLoop={playerLoop} setPlayerLoop={setPlayerLoop} playerShuffle={playerShuffle} setPlayerShuffle={setPlayerShuffle} isInPictureInPicture={playerInPictureInPicture} onPiPSignal={reportPlayerPipSignal} portraitTopInset={portraitStatusInset} onClose={() => { void ScreenOrientation.unlockAsync().catch(() => {}); setSelectedVideo(null); setPlayerComponentKey(null); resetPlayerPipSignals(); }} onSelect={selectPlayerVideo} onProgress={persistProgress} onPlaybackStarted={markPlayed} onTapDiagnostic={setLastPlayerTap} /> : null}
   </View>;
 }
@@ -3094,7 +3458,7 @@ const styles = StyleSheet.create({
   advancedBox: { backgroundColor: C.surface, borderRadius: 13, paddingHorizontal: 12, borderWidth: 1, borderColor: C.line }, toggleRow: { minHeight: 57, flexDirection: "row", alignItems: "center", justifyContent: "space-between", borderBottomWidth: StyleSheet.hairlineWidth, borderColor: C.line, paddingVertical: 9 }, switch: { width: 37, height: 21, borderRadius: 12, backgroundColor: "#333840", padding: 3, justifyContent: "center" }, switchOn: { backgroundColor: C.blue }, knob: { width: 15, height: 15, borderRadius: 8, backgroundColor: "#fff" }, knobOn: { alignSelf: "flex-end" }, capabilityNote: { color: C.tertiary, fontSize: 10, lineHeight: 15, paddingVertical: 9 },
   modalActions: { paddingHorizontal: 18, paddingVertical: 12, paddingBottom: 14, borderTopWidth: StyleSheet.hairlineWidth, borderColor: C.line, flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 10 }, cancelButton: { minHeight: 46, paddingHorizontal: 18, justifyContent: "center" }, cancelText: { color: C.secondary, fontSize: 13, fontWeight: "600" },
   playerHeader: { minHeight: 58, flexDirection: "row", alignItems: "center", paddingHorizontal: 10, gap: 8 }, playerInfo: { paddingHorizontal: 20, paddingTop: 22, gap: 7 }, playerMeta: { color: C.secondary, fontSize: 12 }, offlineNote: { color: C.secondary, fontSize: 11, marginTop: 12 }, playerActions: { flexDirection: "row", justifyContent: "center", gap: 32, marginTop: 26 }, skipButton: { width: 78, height: 62, alignItems: "center", justifyContent: "center", gap: 3 }, skipLabel: { color: C.secondary, fontSize: 9 },
-  playerScreen: { flex: 1, backgroundColor: "#000", justifyContent: "center" }, sectionLabel: { height: 20, paddingHorizontal: 18, justifyContent: "center" }, sectionLabelText: { color: C.blue, fontSize: 10, fontWeight: "700", textTransform: "uppercase" }, pathBar: { position: "absolute", left: 0, right: 0, height: 40, paddingHorizontal: 16, backgroundColor: "#2A2A2E", flexDirection: "row", alignItems: "center", gap: 12 }, pathText: { color: "#D8D8DC", flex: 1, minWidth: 0, fontSize: 13 }, unlockButton: { position: "absolute", width: 44, height: 44, zIndex: 5, alignItems: "center", justifyContent: "center" }, videoViewport: { backgroundColor: "#000", alignItems: "center", justifyContent: "center" }, videoView: { width: "100%", height: "100%" }, playerControls: { ...StyleSheet.absoluteFill, justifyContent: "space-between" }, playerError: { position: "absolute", left: 18, right: 18, top: "36%", padding: 15, borderRadius: 13, backgroundColor: "rgba(35, 18, 20, 0.96)", borderWidth: 1, borderColor: C.red }, playerErrorTitle: { color: "#fff", fontSize: 15, fontWeight: "700", marginBottom: 7 }, playerErrorCopy: { color: "#f3dfe1", fontSize: 11, lineHeight: 16, marginTop: 3 }, playerTop: { width: "100%", paddingHorizontal: 8, paddingBottom: 8, gap: 12 }, playerTitleRow: { width: "100%", minHeight: 44, flexDirection: "row", alignItems: "center", gap: 8 }, topActions: { width: "100%", minHeight: 44, flexGrow: 0 }, topActionsContent: { flexDirection: "row", alignItems: "center", gap: 10, paddingRight: 8 }, playerActionButton: { width: 44, height: 44, alignItems: "center", justifyContent: "center", position: "relative", overflow: "visible" }, playerActionCircle: { width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: "#1c1c1e" }, playerActionInactive: { opacity: 0.42 }, abActionGlyph: { alignItems: "center", justifyContent: "center" }, abActionText: { color: "#fff", fontSize: 17, lineHeight: 17, fontWeight: "700" }, speedActionText: { color: "#fff", fontSize: 22, fontWeight: "700" }, longPressTip: { position: "absolute", left: 0, top: 66, zIndex: 50, paddingHorizontal: 15, paddingVertical: 10, borderRadius: 8, backgroundColor: "#eef3e8", elevation: 8 }, longPressTipText: { color: "#202124", fontSize: 14, fontWeight: "500" }, playerTitle: { flex: 1, minWidth: 0, color: "#fff", fontSize: 14, fontWeight: "600" }, quickActions: { alignItems: "center", gap: 18, paddingHorizontal: 18, paddingVertical: 10 }, quickAction: { alignItems: "center", width: 66, gap: 5 }, actionCircle: { width: 42, height: 42, borderRadius: 21, backgroundColor: "rgba(40,40,44,0.92)", alignItems: "center", justifyContent: "center" }, actionActive: { backgroundColor: C.blue }, actionGlyph: { color: "#fff", fontSize: 12, fontWeight: "700" }, actionLabel: { color: "#fff", fontSize: 9 }, playerBottom: { width: "100%", paddingHorizontal: 12, paddingBottom: 18, gap: 12 }, seekRow: { width: "100%", flexDirection: "row", alignItems: "center", gap: 18 }, seekTime: { color: "#fff", fontSize: 16, minWidth: 54, textAlign: "center", fontVariant: ["tabular-nums"] }, transportRow: { width: "100%", flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 8 }, transportLeft: { justifyContent: "center", alignItems: "flex-start" }, transportCenter: { flex: 1, flexDirection: "row", alignItems: "center", gap: 4, justifyContent: "center" }, transportRight: { flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 10 }, transportButton: { width: 32, height: 44, alignItems: "center", justifyContent: "center" }, zoomGlyphFrame: { width: 30, height: 24, borderRadius: 4, borderWidth: 2, borderColor: "#fff", alignItems: "center", justifyContent: "center" }, thumbImage: { ...StyleSheet.absoluteFill, width: "100%", height: "100%", resizeMode: "cover" }, progressTrack: { position: "absolute", bottom: 0, left: 0, right: 0, height: 3, backgroundColor: "rgba(255,255,255,0.35)" }, progressValue: { height: "100%", backgroundColor: C.blue }, selectedItem: { backgroundColor: "#131f31" }, finishedBadge: { position: "absolute", top: 6, left: 6, backgroundColor: C.blue, borderRadius: 5, paddingHorizontal: 5, paddingVertical: 3 }, newBadge: { position: "absolute", top: 3, left: 3, zIndex: 2, elevation: 2, backgroundColor: C.red, borderRadius: 5, paddingHorizontal: 6, paddingVertical: 2 }, newBadgeText: { color: "#fff", fontSize: 8, fontWeight: "800" }, newBadgeTextLarge: { color: "#fff", fontSize: 11, fontWeight: "800" }, playButton: { width: 54, height: 54, borderRadius: 28, backgroundColor: C.blue, alignItems: "center", justifyContent: "center" }, loopOne: { position: "absolute", color: "#fff", fontSize: 10, fontWeight: "700", right: 0, top: 0 }, loopActionGlyph: { width: 34, height: 34, position: "relative", alignItems: "center", justifyContent: "center" }, playerHint: { position: "absolute", alignSelf: "center", top: "48%", backgroundColor: "rgba(0,0,0,0.75)", paddingHorizontal: 14, paddingVertical: 8, borderRadius: 18 }, playerHintText: { color: "#fff", fontSize: 12 }, abPanel: { position: "absolute", zIndex: 20, right: 16, bottom: 115, width: 245, padding: 13, borderRadius: 14, backgroundColor: "rgba(25,25,27,0.97)" }, zoomPanel: { position: "absolute", zIndex: 21, right: 16, bottom: 115, width: 245, padding: 13, borderRadius: 14, backgroundColor: "rgba(25,25,27,0.97)" }, zoomChoices: { flexDirection: "row", justifyContent: "space-between", gap: 6, marginTop: 12 }, zoomChoice: { flex: 1, paddingVertical: 9, alignItems: "center", borderRadius: 8, backgroundColor: C.raised }, abHeader: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" }, abTitle: { color: "#fff", fontWeight: "700" }, abButtons: { flexDirection: "row", alignItems: "center", justifyContent: "space-around", marginTop: 12 }, abButton: { paddingVertical: 9, paddingHorizontal: 14, borderRadius: 9, backgroundColor: C.raised }, abText: { color: "#fff", fontSize: 12, fontWeight: "600" }, speedLayer: { ...StyleSheet.absoluteFill, zIndex: 30, justifyContent: "center", alignItems: "center", backgroundColor: "rgba(0,0,0,0.48)", paddingHorizontal: 28 }, speedPanel: { padding: 19, borderRadius: 18, backgroundColor: "#202024", gap: 12 }, speedTitle: { color: "#fff", fontSize: 16, fontWeight: "700" }, speedValue: { color: C.blue, fontSize: 22, fontWeight: "700", textAlign: "center" }, speedChips: { flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: 7 }, speedChip: { paddingHorizontal: 10, paddingVertical: 7, borderRadius: 8, backgroundColor: C.chip }, speedChipOn: { backgroundColor: C.blue }, speedChipText: { color: "#fff", fontSize: 11 }, resetSpeed: { color: C.blue, textAlign: "center", fontWeight: "600", paddingVertical: 4 },
+  playerScreen: { flex: 1, backgroundColor: "#000", justifyContent: "center" }, sectionLabel: { height: 20, paddingHorizontal: 18, justifyContent: "center" }, sectionLabelText: { color: C.blue, fontSize: 10, fontWeight: "700", textTransform: "uppercase" }, pathBar: { position: "absolute", left: 0, right: 0, height: 40, paddingHorizontal: 16, backgroundColor: "#2A2A2E", flexDirection: "row", alignItems: "center", gap: 12 }, pathText: { color: "#D8D8DC", flex: 1, minWidth: 0, fontSize: 13 }, unlockButton: { position: "absolute", width: 44, height: 44, zIndex: 5, alignItems: "center", justifyContent: "center" }, quickSpeedOverlay: { position: "absolute", top: 20, left: 0, right: 0, alignItems: "center", zIndex: 10 }, quickSpeedPanel: { backgroundColor: "rgba(0,0,0,0.7)", borderRadius: 28, alignItems: "stretch" }, quickSpeedExpanded: { padding: 10, gap: 5 }, quickSpeedCollapsed: { alignSelf: "center", paddingHorizontal: 16, paddingVertical: 9 }, quickSpeedTicks: { flexDirection: "row", alignItems: "center", height: 18 }, quickSpeedEdgeLabel: { width: 48 }, quickSpeedTickTrack: { flex: 1, height: 18, marginHorizontal: 4, position: "relative" }, quickSpeedTickLabel: { position: "absolute", top: 0, width: 40, marginLeft: -20, color: "#FFFFFF", fontSize: 13, lineHeight: 18, fontWeight: "400", textAlign: "center" }, quickSpeedTickActive: { color: C.blue, fontWeight: "500" }, quickSpeedSliderRow: { flexDirection: "row", alignItems: "center" }, quickSpeedEndLabel: { width: 48, color: "#FFFFFF", fontSize: 17, lineHeight: 22, fontWeight: "400", textAlign: "center" }, quickSpeedTrackArea: { flex: 1, height: 20, marginHorizontal: 4, justifyContent: "center", position: "relative" }, quickSpeedTrack: { position: "absolute", left: 0, right: 0, top: "50%", height: 5, marginTop: -2.5, borderRadius: 3, backgroundColor: "rgba(208,208,208,0.78)" }, quickSpeedDot: { position: "absolute", top: "50%", width: 5, height: 5, marginLeft: -2.5, marginTop: -2.5, borderRadius: 3, backgroundColor: "#FFFFFF" }, quickSpeedKnob: { position: "absolute", top: "50%", width: 12, height: 12, marginLeft: -6, marginTop: -6, borderRadius: 6, backgroundColor: C.blue }, quickSpeedCaptionRow: { minHeight: 24, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8 }, quickSpeedCaption: { color: "#FFFFFF", fontSize: 17, lineHeight: 22, fontWeight: "400" }, recycleBinOverlay: { ...StyleSheet.absoluteFill, zIndex: 80, elevation: 80 }, recycleBinHeader: { height: 58, flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 15, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: C.line }, recycleBinHeaderAction: { color: C.blue, fontSize: 12, fontWeight: "800", letterSpacing: 0.5 }, recycleBinDisabled: { opacity: 0.35 }, recycleBinNotice: { color: C.secondary, fontSize: 12, lineHeight: 17, paddingHorizontal: 16, paddingVertical: 8, backgroundColor: C.surface }, recycleBinList: { paddingHorizontal: 16, paddingTop: 4, paddingBottom: 18 }, recycleBinListSelected: { paddingBottom: 90 }, recycleBinRow: { minHeight: 82, flexDirection: "row", alignItems: "center", borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: C.line, paddingVertical: 9 }, recycleBinRowSelected: { backgroundColor: "#131f31" }, recycleBinRowMain: { flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 11 }, recycleBinThumbnail: { width: 100, height: 58, flexShrink: 0, borderRadius: 6, backgroundColor: "#1C1C1E", alignItems: "center", justifyContent: "center" }, recycleBinTextBlock: { flex: 1, minWidth: 0, justifyContent: "center" }, recycleBinTitle: { color: C.text, fontSize: 15, lineHeight: 20 }, recycleBinDeleted: { color: "#E6E6E6", fontSize: 12, lineHeight: 17 }, recycleBinSize: { alignSelf: "flex-start", color: "#D0D0D0", fontSize: 11, lineHeight: 15, marginTop: 2, backgroundColor: "#4A4A4C", paddingHorizontal: 6, borderRadius: 3 }, recycleBinPath: { color: C.secondary, fontSize: 11, lineHeight: 15, marginTop: 2 }, recycleBinKebab: { width: 38, height: 44, flexShrink: 0, alignItems: "center", justifyContent: "center" }, recycleBinEmpty: { flex: 1, alignItems: "center", justifyContent: "center" }, recycleBinBottomBar: { position: "absolute", bottom: 0, left: 0, right: 0, minHeight: 68, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: C.line, backgroundColor: C.background, paddingHorizontal: 12, flexDirection: "row", alignItems: "center", justifyContent: "space-between" }, recycleBinActions: { flexDirection: "row", alignItems: "center", gap: 1 }, recycleBinActionButton: { width: 40, height: 44, alignItems: "center", justifyContent: "center" }, recycleBinBusyOverlay: { ...StyleSheet.absoluteFill, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(0,0,0,0.18)" }, recycleBinConfirmBackdrop: { ...StyleSheet.absoluteFill, zIndex: 100, justifyContent: "center", paddingHorizontal: 24, backgroundColor: "rgba(0,0,0,0.68)" }, recycleBinConfirmActions: { flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 26, marginTop: 22 }, recycleBinCancel: { color: C.secondary, fontSize: 14, fontWeight: "700" }, recycleBinDelete: { color: C.red, fontSize: 14, fontWeight: "800", letterSpacing: 0.4 }, videoViewport: { backgroundColor: "#000", alignItems: "center", justifyContent: "center" }, videoView: { width: "100%", height: "100%" }, playerControls: { ...StyleSheet.absoluteFill, justifyContent: "space-between" }, playerError: { position: "absolute", left: 18, right: 18, top: "36%", padding: 15, borderRadius: 13, backgroundColor: "rgba(35, 18, 20, 0.96)", borderWidth: 1, borderColor: C.red }, playerErrorTitle: { color: "#fff", fontSize: 15, fontWeight: "700", marginBottom: 7 }, playerErrorCopy: { color: "#f3dfe1", fontSize: 11, lineHeight: 16, marginTop: 3 }, playerTop: { width: "100%", paddingHorizontal: 8, paddingBottom: 8, gap: 12 }, playerTitleRow: { width: "100%", minHeight: 44, flexDirection: "row", alignItems: "center", gap: 8 }, topActions: { width: "100%", minHeight: 44, flexGrow: 0 }, topActionsContent: { flexDirection: "row", alignItems: "center", gap: 10, paddingRight: 8 }, playerActionButton: { width: 44, height: 44, alignItems: "center", justifyContent: "center", position: "relative", overflow: "visible" }, playerActionCircle: { width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: "#1c1c1e" }, playerActionInactive: { opacity: 0.42 }, abActionGlyph: { alignItems: "center", justifyContent: "center" }, abActionText: { color: "#fff", fontSize: 17, lineHeight: 17, fontWeight: "700" }, speedActionText: { color: "#fff", fontSize: 22, fontWeight: "700" }, longPressTip: { position: "absolute", left: 0, top: 66, zIndex: 50, paddingHorizontal: 15, paddingVertical: 10, borderRadius: 8, backgroundColor: "#eef3e8", elevation: 8 }, longPressTipText: { color: "#202124", fontSize: 14, fontWeight: "500" }, playerTitle: { flex: 1, minWidth: 0, color: "#fff", fontSize: 14, fontWeight: "600" }, quickActions: { alignItems: "center", gap: 18, paddingHorizontal: 18, paddingVertical: 10 }, quickAction: { alignItems: "center", width: 66, gap: 5 }, actionCircle: { width: 42, height: 42, borderRadius: 21, backgroundColor: "rgba(40,40,44,0.92)", alignItems: "center", justifyContent: "center" }, actionActive: { backgroundColor: C.blue }, actionGlyph: { color: "#fff", fontSize: 12, fontWeight: "700" }, actionLabel: { color: "#fff", fontSize: 9 }, playerBottom: { width: "100%", paddingHorizontal: 12, paddingBottom: 18, gap: 12 }, seekRow: { width: "100%", flexDirection: "row", alignItems: "center", gap: 18 }, seekTime: { color: "#fff", fontSize: 16, minWidth: 54, textAlign: "center", fontVariant: ["tabular-nums"] }, transportRow: { width: "100%", flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 8 }, transportLeft: { justifyContent: "center", alignItems: "flex-start" }, transportCenter: { flex: 1, flexDirection: "row", alignItems: "center", gap: 4, justifyContent: "center" }, transportRight: { flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 10 }, transportButton: { width: 32, height: 44, alignItems: "center", justifyContent: "center" }, zoomGlyphFrame: { width: 30, height: 24, borderRadius: 4, borderWidth: 2, borderColor: "#fff", alignItems: "center", justifyContent: "center" }, thumbImage: { ...StyleSheet.absoluteFill, width: "100%", height: "100%", resizeMode: "cover" }, progressTrack: { position: "absolute", bottom: 0, left: 0, right: 0, height: 3, backgroundColor: "rgba(255,255,255,0.35)" }, progressValue: { height: "100%", backgroundColor: C.blue }, selectedItem: { backgroundColor: "#131f31" }, finishedBadge: { position: "absolute", top: 6, left: 6, backgroundColor: C.blue, borderRadius: 5, paddingHorizontal: 5, paddingVertical: 3 }, newBadge: { position: "absolute", top: 3, left: 3, zIndex: 2, elevation: 2, backgroundColor: C.red, borderRadius: 5, paddingHorizontal: 6, paddingVertical: 2 }, newBadgeText: { color: "#fff", fontSize: 8, fontWeight: "800" }, newBadgeTextLarge: { color: "#fff", fontSize: 11, fontWeight: "800" }, playButton: { width: 54, height: 54, borderRadius: 28, backgroundColor: C.blue, alignItems: "center", justifyContent: "center" }, loopOne: { position: "absolute", color: "#fff", fontSize: 10, fontWeight: "700", right: 0, top: 0 }, loopActionGlyph: { width: 34, height: 34, position: "relative", alignItems: "center", justifyContent: "center" }, playerHint: { position: "absolute", alignSelf: "center", top: "48%", backgroundColor: "rgba(0,0,0,0.75)", paddingHorizontal: 14, paddingVertical: 8, borderRadius: 18 }, playerHintText: { color: "#fff", fontSize: 12 }, abPanel: { position: "absolute", zIndex: 20, right: 16, bottom: 115, width: 245, padding: 13, borderRadius: 14, backgroundColor: "rgba(25,25,27,0.97)" }, zoomPanel: { position: "absolute", zIndex: 21, right: 16, bottom: 115, width: 245, padding: 13, borderRadius: 14, backgroundColor: "rgba(25,25,27,0.97)" }, zoomChoices: { flexDirection: "row", justifyContent: "space-between", gap: 6, marginTop: 12 }, zoomChoice: { flex: 1, paddingVertical: 9, alignItems: "center", borderRadius: 8, backgroundColor: C.raised }, abHeader: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" }, abTitle: { color: "#fff", fontWeight: "700" }, abButtons: { flexDirection: "row", alignItems: "center", justifyContent: "space-around", marginTop: 12 }, abButton: { paddingVertical: 9, paddingHorizontal: 14, borderRadius: 9, backgroundColor: C.raised }, abText: { color: "#fff", fontSize: 12, fontWeight: "600" }, speedLayer: { ...StyleSheet.absoluteFill, zIndex: 30, justifyContent: "center", alignItems: "center", backgroundColor: "rgba(0,0,0,0.48)", paddingHorizontal: 28 }, speedPanel: { padding: 19, borderRadius: 18, backgroundColor: "#202024", gap: 12 }, speedTitle: { color: "#fff", fontSize: 16, fontWeight: "700" }, speedValue: { color: C.blue, fontSize: 22, fontWeight: "700", textAlign: "center" }, speedChips: { flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: 7 }, speedChip: { paddingHorizontal: 10, paddingVertical: 7, borderRadius: 8, backgroundColor: C.chip }, speedChipOn: { backgroundColor: C.blue }, speedChipText: { color: "#fff", fontSize: 11 }, resetSpeed: { color: C.blue, textAlign: "center", fontWeight: "600", paddingVertical: 4 },
   extensionInputRow: { flexDirection: "row", gap: 8, marginTop: 5, marginBottom: 8 }, textInput: { minHeight: 46, flex: 1, borderRadius: 11, backgroundColor: C.surface, borderWidth: 1, borderColor: C.line, color: C.text, paddingHorizontal: 12, fontSize: 13 }, addButton: { paddingHorizontal: 14, borderRadius: 11, backgroundColor: C.blue, flexDirection: "row", alignItems: "center", gap: 4 }, addButtonText: { color: "#fff", fontWeight: "700", fontSize: 12 }, extensionChips: { flexDirection: "row", flexWrap: "wrap", gap: 7, marginBottom: 18 }, extensionChip: { flexDirection: "row", alignItems: "center", gap: 5, paddingVertical: 7, paddingHorizontal: 9, borderRadius: 10, backgroundColor: C.surface, borderWidth: 1, borderColor: C.line }, extensionText: { color: C.text, fontSize: 11, fontWeight: "600" }, settingsSectionHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 3 },
   viewBackdrop: { flex: 1, backgroundColor: "rgba(0,0,0,0.68)", justifyContent: "center", alignItems: "center", padding: 18 },
   viewCard: { width: "100%", maxWidth: 560, maxHeight: "92%", backgroundColor: "#2A2A2C", borderRadius: 22, overflow: "hidden" },

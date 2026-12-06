@@ -57,6 +57,7 @@ export async function scanAllFilesStorage(options: {
     for (const entry of entries) {
       entriesVisited++;
       if (entriesVisited >= maxEntries) break;
+      if (entry.isDirectory && entry.name === ".MyVideoPlayer-Recycle") continue;
       if (!options.includeHidden && entry.name.startsWith(".")) continue;
       const canonicalPath = entry.path.replace(/\/$/, "");
       if (entry.isDirectory) {

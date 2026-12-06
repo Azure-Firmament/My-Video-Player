@@ -238,6 +238,7 @@ export async function chooseAndScanFolder(options: {
         }
         const isDirectory = nested !== null || (!isVideoName && info?.exists === true && info.isDirectory);
         if (isDirectory) {
+          if (name === ".MyVideoPlayer-Recycle") { stats.dropped["recycle bin folder skipped"] = (stats.dropped["recycle bin folder skipped"] ?? 0) + 1; publish(); continue; }
           if (!options.includeHidden && name.startsWith(".")) { stats.dropped["hidden folder"] = (stats.dropped["hidden folder"] ?? 0) + 1; continue; }
           stats.foldersEntered++; publish(); await walk(uri, relative ? `${relative}/${name}` : name, depth + 1); continue;
         }
