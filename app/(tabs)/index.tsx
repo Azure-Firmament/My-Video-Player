@@ -8,7 +8,7 @@ import { Lexend_400Regular, Lexend_500Medium } from "@expo-google-fonts/lexend";
 import { useFonts } from "expo-font";
 import { useVideoPlayer, VideoView } from "expo-video";
 import { StatusBar } from "expo-status-bar";
-import { Gesture, GestureDetector, GestureHandlerRootView } from "react-native-gesture-handler";
+import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import * as NavigationBar from "expo-navigation-bar";
 import { useFocusEffect } from "expo-router";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from "react";
@@ -18,6 +18,7 @@ import {
   Animated,
   AppState,
   BackHandler,
+  Dimensions,
   FlatList,
   Modal,
   Platform,
@@ -30,6 +31,7 @@ import {
   TextInput,
   Image,
   View,
+  type ScaledSize,
   useWindowDimensions,
 } from "react-native";
 import Slider from "@react-native-community/slider";
@@ -92,6 +94,7 @@ type PlayerTapDiagnostic = {
   handlerRan: boolean;
   handler: string;
 };
+type PiPSignalSource = "videoView" | "windowSize";
 type TransferConflictState = {
   mode: TransferMode;
   sources: string[];
@@ -108,6 +111,7 @@ type SideTap = { side: "left" | "right"; controlsBefore: boolean; startPosition:
 type SideSeekSequence = { side: "left" | "right"; controlsBefore: boolean; basePosition: number; targetPosition: number; seeks: number };
 
 function createTransferOperationId() { return `transfer-${Date.now()}-${Math.random().toString(36).slice(2)}`; }
+function currentPipDiagnosticTime() { return new Date().toLocaleTimeString(); }
 function setPlayerTime(player: ReturnType<typeof useVideoPlayer>, value: number) { player.currentTime = value; }
 function setPlayerRate(player: ReturnType<typeof useVideoPlayer>, value: number) { if (player.playbackRate !== value) player.playbackRate = value; }
 function setPlayerVolume(player: ReturnType<typeof useVideoPlayer>, value: number) { player.volume = value; }
@@ -821,8 +825,8 @@ function PlayerModal({
   resumeAt,
   onPlaybackStarted,
   onTapDiagnostic,
+  onPiPSignal,
   isInPictureInPicture,
-  onPictureInPictureChange,
   playerLoop: loop,
   setPlayerLoop: setLoop,
   playerShuffle: shuffle,
@@ -836,8 +840,8 @@ function PlayerModal({
   resumeAt: number;
   onPlaybackStarted: (video: PlayerVideo) => void;
   onTapDiagnostic: (value: PlayerTapDiagnostic) => void;
+  onPiPSignal: (source: PiPSignalSource, active: boolean) => void;
   isInPictureInPicture: boolean;
-  onPictureInPictureChange: (active: boolean) => void;
   playerLoop: number;
   setPlayerLoop: React.Dispatch<React.SetStateAction<number>>;
   playerShuffle: boolean;
@@ -975,9 +979,12 @@ function PlayerModal({
   }, [player, sourceUri, video.filename]);
 
   const handlePictureInPictureStart = useCallback(() => {
-    if (Platform.OS !== "android") return;
-    pipVisualModeRef.current = true;
-    onPictureInPictureChange(true);
+    onPiPSignal("videoView", true);
+  }, [onPiPSignal]);
+  const handlePictureInPictureStop = useCallback(() => {
+    onPiPSignal("videoView", false);
+  }, [onPiPSignal]);
+  const enterPictureInPictureMode = useCallback(() => {
     if (hideTimer.current) clearTimeout(hideTimer.current);
     if (unlockTimer.current) clearTimeout(unlockTimer.current);
     if (tapTimer.current) clearTimeout(tapTimer.current);
@@ -1008,11 +1015,8 @@ function PlayerModal({
       pipOrientationLock.current = { videoId: video.id, lock };
       return ScreenOrientation.unlockAsync().then(() => lock);
     }).catch(() => ScreenOrientation.unlockAsync().then(() => null).catch(() => null));
-  }, [onPictureInPictureChange, quickSpeedController, video.id, zoomController]);
-  const handlePictureInPictureStop = useCallback(() => {
-    if (Platform.OS !== "android") return;
-    pipVisualModeRef.current = false;
-    onPictureInPictureChange(false);
+  }, [quickSpeedController, video.id, zoomController]);
+  const leavePictureInPictureMode = useCallback(() => {
     zoomController.setLayout(viewportWidth, viewportHeight, video.width, video.height, PixelRatio.get());
     const restoreOrientation = (lock: ScreenOrientation.OrientationLock | null) => {
       const saved = pipOrientationLock.current;
@@ -1046,7 +1050,17 @@ function PlayerModal({
         setPlaying(false);
       }
     }, 1200);
-  }, [onPictureInPictureChange, player, quickSpeedController, unlockVisible, video.height, video.id, video.width, viewportHeight, viewportWidth, zoomController]);
+  }, [initialLandscapeRef, player, quickSpeedController, unlockVisible, video.height, video.id, video.width, viewportHeight, viewportWidth, zoomController]);
+  useEffect(() => {
+    const nextPipState = Platform.OS === "android" && isInPictureInPicture;
+    if (pipVisualModeRef.current === nextPipState) return;
+    const transitionTimer = setTimeout(() => {
+      pipVisualModeRef.current = nextPipState;
+      if (nextPipState) enterPictureInPictureMode();
+      else leavePictureInPictureMode();
+    }, 0);
+    return () => clearTimeout(transitionTimer);
+  }, [enterPictureInPictureMode, isInPictureInPicture, leavePictureInPictureMode]);
 
   const ordered = useMemo(() => playlist.length ? playlist : [video], [playlist, video]);
   useEffect(() => {
@@ -1572,9 +1586,7 @@ function PlayerModal({
   const quickSpeedVisibleEnd = Math.min(QUICK_SPEED_STEPS.length, quickSpeedIndex + 3);
   const quickSpeedText = (value: number) => `${Number.isInteger(value) ? value.toFixed(1) : value}x`;
 
-  return <Modal visible animationType="fade" transparent={pipVisualMode} onRequestClose={() => { if (speedOpen) setSpeedOpen(false); else if (zoomOpen) setZoomOpen(false); else if (abOpen) setAbOpen(false); else onClose(); }} statusBarTranslucent supportedOrientations={["portrait", "landscape", "portrait-upside-down", "landscape-left", "landscape-right"]}>
-    <GestureHandlerRootView pointerEvents={pipVisualMode ? "none" : "auto"} style={{ flex: 1 }}>
-    <View style={[styles.playerScreen, pipVisualMode && { backgroundColor: "transparent" }]}>
+  return <View pointerEvents={pipVisualMode ? "none" : "auto"} style={[styles.playerScreen, { position: "absolute", top: -safeInsets.top, left: -safeInsets.left, right: -safeInsets.right, bottom: 0, zIndex: 999, elevation: 999 }, pipVisualMode && { backgroundColor: "transparent" }]}>
       <StatusBar hidden />
       <View ref={playerViewportRef} style={[styles.videoViewport, pipVisualMode && { backgroundColor: "transparent" }]} onLayout={(event) => { if (pipVisualModeRef.current) return; const { width, height } = event.nativeEvent.layout; zoomController.setLayout(width, height, video.width, video.height, PixelRatio.get()); setViewportWidth(width); setViewportHeight(height); }}>
         <VideoView ref={videoView} player={player} style={[styles.videoView, { opacity: pipVisualMode || orientationReady ? 1 : 0, transform: pipVisualMode ? [] : [{ scale: zoomController.renderScale }, { translateX: zoomController.panX }, { translateY: zoomController.panY }] }]} contentFit={pipVisualMode ? "contain" : fit === "stretch" ? "fill" : "contain"} nativeControls={false} allowsPictureInPicture startsPictureInPictureAutomatically={supportsAndroidPiP && pipPlaybackActive} onPictureInPictureStart={handlePictureInPictureStart} onPictureInPictureStop={handlePictureInPictureStop} />
@@ -1629,13 +1641,13 @@ function PlayerModal({
         {speedOpen ? <View style={styles.speedLayer}><Pressable style={StyleSheet.absoluteFill} onPress={() => setSpeedOpen(false)} /><View style={styles.speedPanel}><Text style={styles.speedTitle}>Playback speed</Text><Text style={styles.speedValue}>{speed.toFixed(2)}×</Text><Slider minimumValue={0.25} maximumValue={4} step={0.05} value={speed} minimumTrackTintColor={C.blue} maximumTrackTintColor="#555" thumbTintColor="#fff" onValueChange={setSpeed} onSlidingComplete={(value) => { setSpeed(value); setPlayerRate(player, value); }} /><View style={styles.speedChips}>{[0.25, 0.5, 1, 1.5, 2, 2.5, 3, 4].map((value) => <Pressable key={value} onPress={() => { setSpeed(value); setPlayerRate(player, value); }} style={[styles.speedChip, speed === value && styles.speedChipOn]}><Text style={styles.speedChipText}>{value}×</Text></Pressable>)}</View><Pressable onPress={() => { setSpeed(1); setPlayerRate(player, 1); }}><Text style={styles.resetSpeed}>Reset</Text></Pressable></View></View> : null}
         </> : null}
       </View>
-    </View>
-    </GestureHandlerRootView>
-  </Modal>;
+  </View>;
 }
 export default function HomeScreen() {
   const [lexendLoaded] = useFonts({ Lexend_400Regular, Lexend_500Medium });
   const safeInsets = useSafeAreaInsets();
+  const libraryWindowDimensions = useWindowDimensions();
+  const [screenDimensions, setScreenDimensions] = useState(() => Dimensions.get("screen"));
   useFocusEffect(useCallback(() => {
     setPlayedClockScreenFocused(true);
     if (Platform.OS === "android") void NavigationBar.setVisibilityAsync("hidden").catch(() => {});
@@ -1678,6 +1690,62 @@ export default function HomeScreen() {
   const [playerShuffle, setPlayerShuffle] = useState(false);
   const [selectedVideo, setSelectedVideo] = useState<PlayerVideo | null>(null);
   const [playerInPictureInPicture, setPlayerInPictureInPicture] = useState(false);
+  const [playerPipDiagnostic, setPlayerPipDiagnostic] = useState({
+    lastEvent: "No PiP event recorded",
+    eventTime: "—",
+    windowWidth: libraryWindowDimensions.width,
+    windowHeight: libraryWindowDimensions.height,
+    screenWidth: screenDimensions.width,
+    screenHeight: screenDimensions.height,
+  });
+  const playerPipEventSignalRef = useRef(false);
+  const playerPipWindowSignalRef = useRef(false);
+  const playerPipDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reportPlayerPipSignal = useCallback((source: PiPSignalSource, active: boolean) => {
+    if (Platform.OS !== "android") return;
+    let eventLabel: string | null = null;
+    if (source === "videoView") {
+      playerPipEventSignalRef.current = active;
+      eventLabel = active ? "VideoView PiP start" : "VideoView PiP stop";
+    } else if (playerPipWindowSignalRef.current !== active) {
+      playerPipWindowSignalRef.current = active;
+      eventLabel = active ? "Window entered PiP-sized dimensions" : "Window returned to full size";
+    }
+    setPlayerPipDiagnostic((previous) => ({
+      lastEvent: eventLabel ?? previous.lastEvent,
+      eventTime: eventLabel ? currentPipDiagnosticTime() : previous.eventTime,
+      windowWidth: libraryWindowDimensions.width,
+      windowHeight: libraryWindowDimensions.height,
+      screenWidth: screenDimensions.width,
+      screenHeight: screenDimensions.height,
+    }));
+    if (playerPipDebounceRef.current) clearTimeout(playerPipDebounceRef.current);
+    playerPipDebounceRef.current = setTimeout(() => {
+      setPlayerInPictureInPicture(playerPipEventSignalRef.current || playerPipWindowSignalRef.current);
+      playerPipDebounceRef.current = null;
+    }, 180);
+  }, [libraryWindowDimensions.height, libraryWindowDimensions.width, screenDimensions.height, screenDimensions.width]);
+  const resetPlayerPipSignals = useCallback(() => {
+    playerPipEventSignalRef.current = false;
+    playerPipWindowSignalRef.current = false;
+    if (playerPipDebounceRef.current) clearTimeout(playerPipDebounceRef.current);
+    playerPipDebounceRef.current = null;
+    setPlayerInPictureInPicture(false);
+  }, []);
+  useEffect(() => {
+    const subscription = Dimensions.addEventListener("change", ({ screen }: { screen: ScaledSize }) => setScreenDimensions(screen));
+    return () => subscription.remove();
+  }, []);
+  useEffect(() => {
+    const windowArea = libraryWindowDimensions.width * libraryWindowDimensions.height;
+    const screenArea = screenDimensions.width * screenDimensions.height;
+    if (screenArea <= 0) return;
+    const signalTimer = setTimeout(() => reportPlayerPipSignal("windowSize", windowArea < screenArea * 0.5), 0);
+    return () => clearTimeout(signalTimer);
+  }, [libraryWindowDimensions.height, libraryWindowDimensions.width, reportPlayerPipSignal, screenDimensions.height, screenDimensions.width]);
+  useEffect(() => () => {
+    if (playerPipDebounceRef.current) clearTimeout(playerPipDebounceRef.current);
+  }, []);
   const [playerComponentKey, setPlayerComponentKey] = useState<string | null>(null);
   const [playerPlaylist, setPlayerPlaylist] = useState<PlayerVideo[]>([]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -2832,7 +2900,7 @@ export default function HomeScreen() {
       contentContainerStyle={[styles.listContent, pathBarVisible ? { paddingBottom: pathBarListPaddingBottom } : null, styles.listFill, !(folderMode && browsePath ? directBrowseVideos.length || browseChildren.length : folderVideos.length) && styles.emptyList]} columnWrapperStyle={data.settings.layout === "grid" ? styles.gridRow : undefined}
       refreshControl={<RefreshControl refreshing={busy} onRefresh={() => void scan(false)} tintColor={C.blue} progressBackgroundColor={C.surface} />}
       ListHeaderComponent={folderMode && browsePath && (browseChildren.length > 0 || directBrowseVideos.length > 0) ? <View>{browseChildren.length ? <><Text style={data.settings.layout === "list" ? listSectionHeaderStyle : [styles.folderVideosLabel, { marginTop: 0 }]}>Folders</Text>{sortFolderRows(browseChildren).map((folder) => <FolderCard key={folder.id} folder={folder} layout={data.settings.layout} lexendLoaded={lexendLoaded} lastPlayed={folder.videos.some((video) => data.lastPlayedByFolder[video.albumId ?? "device"] === video.id)} titleColor={folder.videos.some((video) => video.id === lastPlayedUnfinishedInBrowse) ? C.blue : C.text} unplayed={folder.videos.filter((video) => isNewVideo(video, data)).length} onPress={() => setBrowsePath(folder.path ?? null)} />)}</> : null}{directBrowseVideos.length ? <Text style={data.settings.layout === "list" ? listSectionHeaderStyle : [styles.folderVideosLabel, !browseChildren.length && { marginTop: 0 }]}>Videos</Text> : null}</View> : currentFolder !== null ? <View>{data.settings.mode === "folders" && openedChildFolders.length ? <><Text style={data.settings.layout === "list" ? listSectionHeaderStyle : styles.folderVideosLabel}>Folders</Text>{openedChildFolders.map((folder) => <FolderCard key={folder.id} folder={folder} layout={data.settings.layout} lexendLoaded={lexendLoaded} lastPlayed={folder.videos.some((video) => data.lastPlayedByFolder[video.albumId ?? "device"] === video.id)} unplayed={folder.videos.filter((video) => isNewVideo(video, data)).length} onPress={() => openFolder(folder)} />)}</> : null}<Text style={data.settings.layout === "list" ? listSectionHeaderStyle : styles.folderVideosLabel}>Videos</Text></View> : undefined}
-      renderItem={({ item }) => <VideoCard video={item} layout={data.settings.layout} settings={data.settings} lexendLoaded={lexendLoaded} isNew={isNewVideo(item, data)} playedAt={data.playedAt[item.id]} progress={data.progress[item.id]} mark={data.marks[item.id]} selected={selectedIds.includes(item.id)} lastPlayed={data.lastPlayedByFolder[item.albumId ?? "device"] === item.id} titleColor={data.settings.mode === "files" && currentFolder === null ? isPlayHistoryVideoFinished(item, data) ? C.secondary : lastPlayedUnfinishedVideoId === item.id ? C.blue : C.text : data.settings.mode === "all" && currentFolder !== null ? isPlayHistoryVideoFinished(item, data) ? C.secondary : lastPlayedUnfinishedInCurrentFolder === item.id ? C.blue : C.text : folderMode && browsePath ? isPlayHistoryVideoFinished(item, data) ? C.secondary : lastPlayedUnfinishedInBrowse === item.id ? C.blue : C.text : undefined} onLongPress={() => toggleSelection(item)} onMetadata={receiveVideoMetadata} onPress={() => { if (selectedIds.length) { toggleSelection(item); return; } setPlayerPlaylist([...visiblePlaybackVideos]); setPlayerComponentKey(item.id); setPlayerInPictureInPicture(false); setSelectedVideo(item); }} /> }
+      renderItem={({ item }) => <VideoCard video={item} layout={data.settings.layout} settings={data.settings} lexendLoaded={lexendLoaded} isNew={isNewVideo(item, data)} playedAt={data.playedAt[item.id]} progress={data.progress[item.id]} mark={data.marks[item.id]} selected={selectedIds.includes(item.id)} lastPlayed={data.lastPlayedByFolder[item.albumId ?? "device"] === item.id} titleColor={data.settings.mode === "files" && currentFolder === null ? isPlayHistoryVideoFinished(item, data) ? C.secondary : lastPlayedUnfinishedVideoId === item.id ? C.blue : C.text : data.settings.mode === "all" && currentFolder !== null ? isPlayHistoryVideoFinished(item, data) ? C.secondary : lastPlayedUnfinishedInCurrentFolder === item.id ? C.blue : C.text : folderMode && browsePath ? isPlayHistoryVideoFinished(item, data) ? C.secondary : lastPlayedUnfinishedInBrowse === item.id ? C.blue : C.text : undefined} onLongPress={() => toggleSelection(item)} onMetadata={receiveVideoMetadata} onPress={() => { if (selectedIds.length) { toggleSelection(item); return; } setPlayerPlaylist([...visiblePlaybackVideos]); setPlayerComponentKey(item.id); resetPlayerPipSignals(); setSelectedVideo(item); }} /> }
       ListEmptyComponent={folderMode && browsePath && browseChildren.length ? undefined : currentFolder !== null ? <EmptyResults title="No videos found in this folder" detail={`Looked for folder key: ${currentFolder}. ${folderEmptyReason}`} /> : folderMode && browsePath ? undefined : <EmptyResults title="No videos here" detail="Try another folder or scan the device again." action="Scan again" onAction={() => void scan()} />}
     />}
     {pathBarVisible ? <View pointerEvents="none" style={[styles.pathBar, { bottom: 0, height: 40 + safeInsets.bottom, paddingBottom: safeInsets.bottom }]}><MCI name="folder" size={24} color="#B8B8BD" /><Text numberOfLines={1} ellipsizeMode="head" style={[styles.pathText, lexendLoaded ? videoListStyles.regularFont : null]}>{libraryFolderPath}</Text></View> : null}
@@ -2964,6 +3032,7 @@ export default function HomeScreen() {
         <View style={styles.settingsSectionHeader}><SectionTitle>Granted folders</SectionTitle><Pressable style={styles.outlineButton} onPress={() => void scanFolder()} disabled={busy}><Text style={styles.outlineText}>Add folder</Text></Pressable></View>
         {grantedFolders.length ? grantedFolders.map((grant) => <View key={grant.uri} style={styles.transferCard}><View style={{ flex: 1 }}><Text style={styles.rowTitle}>{grant.name}</Text><Text style={styles.rowDetail} numberOfLines={2}>{grant.uri}</Text><Text style={styles.rowDetail}>{grant.videos.length} saved video results</Text></View><Pressable accessibilityRole="button" accessibilityLabel={`Remove ${grant.name}`} style={styles.outlineButton} onPress={() => { const remaining = grantedFoldersRef.current.filter((item) => item.uri !== grant.uri); const removed = new Set(grant.videos.map((video) => video.id)); const nextVideos = videosRef.current.filter((video) => !removed.has(video.id)); const nextFolders = foldersRef.current.map((folder) => ({ ...folder, videos: folder.videos.filter((video) => !removed.has(video.id)) })).filter((folder) => folder.videos.length > 0); commitLibrary(nextVideos, nextFolders, remaining); }}><Text style={styles.outlineText}>Remove</Text></Pressable></View>) : <Text style={styles.rowDetail}>No saved folders.</Text>}
         <SectionTitle>Player tap diagnostics</SectionTitle><Text style={styles.rowDetail}>Zone: {lastPlayerTap.zone} · gesture: {lastPlayerTap.gesture} · controls: {lastPlayerTap.controlsBefore ? "visible" : "hidden"} → {lastPlayerTap.controlsAfter ? "visible" : "hidden"} · handler {lastPlayerTap.handlerRan ? "ran" : "did not run"} ({lastPlayerTap.handler})</Text>
+        <Text style={styles.rowDetail}>PiP: {playerPipDiagnostic.lastEvent} at {playerPipDiagnostic.eventTime} · window {Math.round(playerPipDiagnostic.windowWidth)}×{Math.round(playerPipDiagnostic.windowHeight)} · screen {Math.round(playerPipDiagnostic.screenWidth)}×{Math.round(playerPipDiagnostic.screenHeight)} · isInPip: {playerInPictureInPicture ? "yes" : "no"}</Text>
         <SectionTitle>View and sort diagnostics</SectionTitle><Text style={styles.rowDetail}>Mode: {data.settings.mode} · Sort: {data.settings.sort} · Direction: {data.settings.ascending ? "ascending" : "descending"}</Text><Text style={styles.rowDetail}>First sort values: {sortDiagnosticDisplayText}</Text>
         <SectionTitle>Last folder scan diagnostics</SectionTitle>
         <View style={styles.transferCard}><View style={{ flex: 1 }}><Text style={styles.rowTitle}>Last folder tapped</Text><Text style={styles.rowDetail}>Key: {lastFolderTap.key || "(none)"} · videos found: {lastFolderTap.videoCount}</Text><Text style={styles.rowDetail}>Opened-folder rows: {lastFolderTap.rowCount} · type: {lastFolderTap.rowType}</Text>{lastFolderTap.rowCount === 0 ? <Text style={styles.rowDetail}>Empty reason: {lastFolderTap.emptyReason}</Text> : null}</View></View>
@@ -2984,7 +3053,7 @@ export default function HomeScreen() {
         </Modal>
       </SafeAreaView>
     </Modal>
-    {selectedVideo ? <PlayerModal key={playerComponentKey ?? selectedVideo.id} video={selectedVideo} resumeAt={data.progress[selectedVideo.id] ?? 0} playlist={playerPlaylist} playerLoop={playerLoop} setPlayerLoop={setPlayerLoop} playerShuffle={playerShuffle} setPlayerShuffle={setPlayerShuffle} isInPictureInPicture={playerInPictureInPicture} onPictureInPictureChange={setPlayerInPictureInPicture} onClose={() => { void ScreenOrientation.unlockAsync().catch(() => {}); setSelectedVideo(null); setPlayerComponentKey(null); setPlayerInPictureInPicture(false); }} onSelect={selectPlayerVideo} onProgress={persistProgress} onPlaybackStarted={markPlayed} onTapDiagnostic={setLastPlayerTap} /> : null}
+    {selectedVideo ? <PlayerModal key={playerComponentKey ?? selectedVideo.id} video={selectedVideo} resumeAt={data.progress[selectedVideo.id] ?? 0} playlist={playerPlaylist} playerLoop={playerLoop} setPlayerLoop={setPlayerLoop} playerShuffle={playerShuffle} setPlayerShuffle={setPlayerShuffle} isInPictureInPicture={playerInPictureInPicture} onPiPSignal={reportPlayerPipSignal} onClose={() => { void ScreenOrientation.unlockAsync().catch(() => {}); setSelectedVideo(null); setPlayerComponentKey(null); resetPlayerPipSignals(); }} onSelect={selectPlayerVideo} onProgress={persistProgress} onPlaybackStarted={markPlayed} onTapDiagnostic={setLastPlayerTap} /> : null}
   </SafeAreaView>;
 }
 
