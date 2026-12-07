@@ -64,7 +64,7 @@ const config: ExpoConfig & { logoUrl: string } = {
   owner: "Azure-Firmament",
   name: env.appName,
   slug: env.appSlug,
-  version: "1.0.30",
+  version: "1.0.31",
   extra: {
     ...publicRuntime,
     eas: {
