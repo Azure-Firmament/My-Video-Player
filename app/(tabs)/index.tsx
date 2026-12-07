@@ -76,7 +76,7 @@ import {
 } from "@/lib/library-settings";
 import { loadCachedLibrary, saveCachedLibrary, type GrantedFolder } from "@/lib/media-cache";
 import { scanAllFilesStorage } from "@/lib/all-files-scan";
-import { addTransferProgressListener, cancelTransfer, captureVideoFrame, checkConflicts, configureLegacyPictureInPicture, createFolder, deleteEntries, getAllFilesStorageRoots, isAllFilesAccessGranted, openAllFilesAccessSettings, renameEntry, transferEntries, type TransferConflictPolicy, type TransferMode, type TransferProgressEvent } from "@/modules/all-files-access";
+import { addPipActionListener, addTransferProgressListener, cancelTransfer, captureVideoFrame, checkConflicts, clearPipActions, configureLegacyPictureInPicture, createFolder, deleteEntries, getAllFilesStorageRoots, isAllFilesAccessGranted, openAllFilesAccessSettings, renameEntry, setPipActions, transferEntries, type PipActionEvent, type TransferConflictPolicy, type TransferMode, type TransferProgressEvent } from "@/modules/all-files-access";
 import DestinationBrowser, { FolderShape } from "@/components/DestinationBrowser";
 
 const ACTION_TIP_AUTO_HIDE_MS = 1000;
@@ -1237,7 +1237,7 @@ function PlayerModal({
     return () => subscription.remove();
   }, [abOpen, onClose, speedOpen, zoomOpen]);
   const videoIndex = ordered.findIndex((item) => item.id === video.id);
-  const moveTo = (direction: -1 | 1) => {
+  const moveTo = useCallback((direction: -1 | 1) => {
     let index = videoIndex + direction;
     if (shuffle && direction === 1 && ordered.length > 1) {
       index = Math.floor(Math.random() * ordered.length);
@@ -1245,7 +1245,9 @@ function PlayerModal({
     }
     if (loop === 1) index = (index + ordered.length) % ordered.length;
     if (index >= 0 && index < ordered.length) onSelect(ordered[index]);
-  };
+  }, [loop, onSelect, ordered, shuffle, videoIndex]);
+  const hasPrevious = loop === 1 || shuffle || videoIndex > 0;
+  const hasNext = loop === 1 || shuffle || videoIndex < ordered.length - 1;
 
   const clearActionTipForControlsHide = useCallback(() => {
     if (longPressTimer.current) clearTimeout(longPressTimer.current);
@@ -1397,6 +1399,32 @@ function PlayerModal({
     if (player.playing) { quickSpeedController.stop(); player.pause(); } else player.play();
     setPlaying(!player.playing);
   }, [player, quickSpeedController]);
+  const pipActionHandlerRef = useRef<(event: PipActionEvent) => void>(() => {});
+  useLayoutEffect(() => {
+    pipActionHandlerRef.current = (event) => {
+      try {
+        if (event.action === "previous") moveTo(-1);
+        else if (event.action === "playPause") togglePlayback();
+        else if (event.action === "next") moveTo(1);
+      } catch {
+        // PiP actions must not interrupt normal player behavior.
+      }
+    };
+  }, [moveTo, togglePlayback]);
+  useEffect(() => {
+    if (!supportsAndroidPiP) return;
+    const removeListener = addPipActionListener((event) => {
+      try { pipActionHandlerRef.current(event); } catch { /* PiP actions are best-effort. */ }
+    });
+    return () => {
+      try { removeListener(); } catch { /* The native module may already be unavailable. */ }
+      clearPipActions();
+    };
+  }, [supportsAndroidPiP]);
+  useEffect(() => {
+    if (!supportsAndroidPiP) return;
+    setPipActions(playing, hasPrevious, hasNext);
+  }, [hasNext, hasPrevious, loop, playing, shuffle, supportsAndroidPiP, video.id]);
   const seek = useCallback((value: number) => {
     const target = Math.max(0, Math.min(duration || 0, value));
     setPlayerTime(player, target);

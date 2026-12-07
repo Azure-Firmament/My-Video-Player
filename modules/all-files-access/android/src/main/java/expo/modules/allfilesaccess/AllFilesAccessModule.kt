@@ -3,10 +3,15 @@ package expo.modules.allfilesaccess
 import android.content.Intent
 import android.content.ActivityNotFoundException
 import android.app.Activity
+import android.app.PendingIntent
 import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
 import android.content.ContentValues
 import android.content.Context
+import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
@@ -29,6 +34,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
+
+private const val PIP_ACTION_PREVIOUS = "previous"
+private const val PIP_ACTION_PLAY_PAUSE = "playPause"
+private const val PIP_ACTION_NEXT = "next"
+private const val PIP_ACTION_EXTRA = "pipAction"
+private const val PIP_INTENT_ACTION_PREVIOUS = "expo.modules.allfilesaccess.action.PIP_PREVIOUS"
+private const val PIP_INTENT_ACTION_PLAY_PAUSE = "expo.modules.allfilesaccess.action.PIP_PLAY_PAUSE"
+private const val PIP_INTENT_ACTION_NEXT = "expo.modules.allfilesaccess.action.PIP_NEXT"
 
 object LegacyPictureInPictureBridge {
   private data class State(val enabled: Boolean, val width: Int, val height: Int)
@@ -59,6 +72,9 @@ object LegacyPictureInPictureBridge {
 class AllFilesAccessModule : Module() {
   private val screenshotSaveLock = Any()
   private val transferLock = Any()
+  private val pipActionReceiverLock = Any()
+  private var pipActionReceiver: BroadcastReceiver? = null
+  private var pipActionReceiverContext: Context? = null
   private var activeTransfer: TransferJob? = null
 
   private data class TransferJob(val operationId: String, val cancelled: AtomicBoolean = AtomicBoolean(false))
@@ -76,7 +92,7 @@ class AllFilesAccessModule : Module() {
 
   override fun definition() = ModuleDefinition {
     Name("AllFilesAccess")
-    Events("onTransferProgress")
+    Events("onTransferProgress", "onPipAction")
 
     Function("isGranted") {
       Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()
@@ -84,6 +100,14 @@ class AllFilesAccessModule : Module() {
 
     Function("configureLegacyPictureInPicture") { enabled: Boolean, width: Int, height: Int ->
       LegacyPictureInPictureBridge.configure(enabled, width, height)
+    }
+
+    Function("setPipActions") { isPlaying: Boolean, hasPrevious: Boolean, hasNext: Boolean ->
+      updatePictureInPictureActions(isPlaying, hasPrevious, hasNext)
+    }
+
+    Function("clearPipActions") {
+      clearPictureInPictureActions()
     }
 
     Function("getStorageRoots") {
@@ -391,6 +415,120 @@ class AllFilesAccessModule : Module() {
       } catch (error: ActivityNotFoundException) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) throw error
         activity.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+      }
+    }
+
+    OnDestroy {
+      unregisterPipActionReceiver()
+    }
+  }
+
+  private fun updatePictureInPictureActions(isPlaying: Boolean, hasPrevious: Boolean, hasNext: Boolean) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+    try {
+      val context = appContext.reactContext?.applicationContext ?: return
+      registerPipActionReceiver(context)
+      val activity = appContext.currentActivity ?: return
+      val actions = listOf(
+        createPipRemoteAction(context, PIP_INTENT_ACTION_PREVIOUS, PIP_ACTION_PREVIOUS, "Previous", android.R.drawable.ic_media_previous, 1001, hasPrevious),
+        createPipRemoteAction(context, PIP_INTENT_ACTION_PLAY_PAUSE, PIP_ACTION_PLAY_PAUSE, if (isPlaying) "Pause" else "Play", if (isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play, 1002, true),
+        createPipRemoteAction(context, PIP_INTENT_ACTION_NEXT, PIP_ACTION_NEXT, "Next", android.R.drawable.ic_media_next, 1003, hasNext),
+      )
+      val maximumActions = activity.getMaxNumPictureInPictureActions().coerceAtLeast(0)
+      val boundedActions = ArrayList(actions.take(maximumActions))
+      activity.runOnUiThread {
+        try {
+          activity.setPictureInPictureParams(PictureInPictureParams.Builder().setActions(boundedActions).build())
+        } catch (_: Exception) {
+          // PiP action updates are best-effort and must not affect playback.
+        }
+      }
+    } catch (_: Exception) {
+      // PiP action updates are optional on unsupported devices.
+    }
+  }
+
+  private fun clearPictureInPictureActions() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+    try {
+      val activity = appContext.currentActivity ?: return
+      activity.runOnUiThread {
+        try {
+          activity.setPictureInPictureParams(PictureInPictureParams.Builder().setActions(emptyList()).build())
+        } catch (_: Exception) {
+          // Clearing optional PiP actions must not affect player shutdown.
+        }
+      }
+    } catch (_: Exception) {
+      // PiP action updates are optional on unsupported devices.
+    }
+  }
+
+  private fun createPipRemoteAction(
+    context: Context,
+    intentAction: String,
+    pipAction: String,
+    label: String,
+    iconResource: Int,
+    requestCode: Int,
+    enabled: Boolean,
+  ): RemoteAction {
+    val intent = Intent(intentAction)
+      .setPackage(context.packageName)
+      .putExtra(PIP_ACTION_EXTRA, pipAction)
+    val pendingIntent = PendingIntent.getBroadcast(
+      context,
+      requestCode,
+      intent,
+      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )
+    return RemoteAction(Icon.createWithResource("android", iconResource), label, label, pendingIntent).apply {
+      isEnabled = enabled
+    }
+  }
+
+  private fun registerPipActionReceiver(context: Context) {
+    synchronized(pipActionReceiverLock) {
+      if (pipActionReceiver != null) return
+      val receiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+          try {
+            val action = intent?.getStringExtra(PIP_ACTION_EXTRA) ?: return
+            if (action == PIP_ACTION_PREVIOUS || action == PIP_ACTION_PLAY_PAUSE || action == PIP_ACTION_NEXT) {
+              sendEvent("onPipAction", mapOf("action" to action))
+            }
+          } catch (_: Exception) {
+            // Action delivery is best-effort and must not affect the PiP host activity.
+          }
+        }
+      }
+      val filter = IntentFilter().apply {
+        addAction(PIP_INTENT_ACTION_PREVIOUS)
+        addAction(PIP_INTENT_ACTION_PLAY_PAUSE)
+        addAction(PIP_INTENT_ACTION_NEXT)
+      }
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+      } else {
+        context.registerReceiver(receiver, filter)
+      }
+      pipActionReceiver = receiver
+      pipActionReceiverContext = context
+    }
+  }
+
+  private fun unregisterPipActionReceiver() {
+    synchronized(pipActionReceiverLock) {
+      val receiver = pipActionReceiver
+      val context = pipActionReceiverContext
+      pipActionReceiver = null
+      pipActionReceiverContext = null
+      if (receiver != null && context != null) {
+        try {
+          context.unregisterReceiver(receiver)
+        } catch (_: Exception) {
+          // The receiver may already have been unregistered by Android during shutdown.
+        }
       }
     }
   }

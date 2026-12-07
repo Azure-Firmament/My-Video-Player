@@ -12,7 +12,12 @@ export type TransferProgressEvent = {
   bytesTotal: number;
   copyFallback?: boolean;
 };
-type TransferEvents = { onTransferProgress: (event: TransferProgressEvent) => void };
+export type PipAction = "previous" | "playPause" | "next";
+export type PipActionEvent = { action: PipAction };
+type TransferEvents = {
+  onTransferProgress: (event: TransferProgressEvent) => void;
+  onPipAction: (event: PipActionEvent) => void;
+};
 export type TransferResult = {
   success: boolean;
   cancelled: boolean;
@@ -25,6 +30,8 @@ export type TransferResult = {
 declare class AllFilesAccessNative extends NativeModule<TransferEvents> {
   isGranted(): boolean;
   configureLegacyPictureInPicture(enabled: boolean, width: number, height: number): void;
+  setPipActions(isPlaying: boolean, hasPrevious: boolean, hasNext: boolean): void;
+  clearPipActions(): void;
   openSettings(): Promise<void>;
   getStorageRoots(): string[];
   getStorageVolumes(): Promise<StorageVolume[]>;
@@ -73,6 +80,16 @@ export async function isAllFilesAccessGranted(): Promise<boolean> {
 export function configureLegacyPictureInPicture(enabled: boolean, width: number, height: number): void {
   if (Platform.OS !== "android") return;
   try { nativeModule().configureLegacyPictureInPicture(enabled, Math.round(width), Math.round(height)); } catch { /* PiP is optional on unsupported devices. */ }
+}
+
+export function setPipActions(isPlaying: boolean, hasPrevious: boolean, hasNext: boolean): void {
+  if (Platform.OS !== "android" || Number(Platform.Version) < 26) return;
+  try { nativeModule().setPipActions(isPlaying, hasPrevious, hasNext); } catch { /* PiP actions are optional on unsupported devices. */ }
+}
+
+export function clearPipActions(): void {
+  if (Platform.OS !== "android" || Number(Platform.Version) < 26) return;
+  try { nativeModule().clearPipActions(); } catch { /* PiP actions are optional on unsupported devices. */ }
 }
 
 export async function getAllFilesStorageRoots(): Promise<string[]> {
@@ -146,6 +163,18 @@ export function addTransferProgressListener(callback: (event: TransferProgressEv
   if (Platform.OS !== "android") return () => {};
   const subscription = nativeModule().addListener("onTransferProgress", callback);
   return () => subscription.remove();
+}
+
+export function addPipActionListener(callback: (event: PipActionEvent) => void): () => void {
+  if (Platform.OS !== "android" || Number(Platform.Version) < 26) return () => {};
+  try {
+    const subscription = nativeModule().addListener("onPipAction", callback);
+    return () => {
+      try { subscription.remove(); } catch { /* The native module may already be destroyed. */ }
+    };
+  } catch {
+    return () => {};
+  }
 }
 
 export function volumeLabel(volume: StorageVolume, indexAmongRemovable: number): string {
