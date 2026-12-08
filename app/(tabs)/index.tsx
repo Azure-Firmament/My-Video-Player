@@ -6,6 +6,7 @@ import * as Sharing from "expo-sharing";
 import * as MediaLibrary from "expo-media-library/legacy";
 import { Lexend_400Regular, Lexend_500Medium } from "@expo-google-fonts/lexend";
 import { useFonts } from "expo-font";
+import Constants from "expo-constants";
 import { useVideoPlayer, VideoView } from "expo-video";
 import { StatusBar } from "expo-status-bar";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
@@ -76,6 +77,22 @@ import {
 } from "@/lib/library-settings";
 import { loadCachedLibrary, saveCachedLibrary, type GrantedFolder } from "@/lib/media-cache";
 import { scanAllFilesStorage } from "@/lib/all-files-scan";
+import {
+  cancelFilenSettingsBackupQueue,
+  clearFilenBackupStatus,
+  DEFAULT_FILEN_BACKUP_STATUS,
+  findFilenSettingsBackup,
+  filenSignInErrorMessage,
+  getStoredFilenAccountEmail,
+  loadFilenSDKRuntime,
+  queueFilenSettingsBackup,
+  recordFilenBackupRestoreStatus,
+  readFilenBackupStatus,
+  signInToFilenAccount,
+  signOutFromFilenAccount,
+  type FilenBackupStatus,
+  type FilenSettingsBackup,
+} from "@/lib/filen-account";
 import { addPipActionListener, addTransferProgressListener, cancelTransfer, captureVideoFrame, checkConflicts, clearPipActions, configureLegacyPictureInPicture, createFolder, deleteEntries, getAllFilesStorageRoots, isAllFilesAccessGranted, openAllFilesAccessSettings, renameEntry, setPipActions, transferEntries, type PipActionEvent, type TransferConflictPolicy, type TransferMode, type TransferProgressEvent } from "@/modules/all-files-access";
 import DestinationBrowser, { FolderShape } from "@/components/DestinationBrowser";
 
@@ -116,6 +133,7 @@ type FilenTestStep = { id: FilenTestStepId; label: string; status: FilenTestStep
 const FILEN_TEST_FOLDER_NAME = "My Video Player Backup";
 const FILEN_TEST_FILE_NAME = "test-backup.json";
 const FILEN_TEST_FILE_CONTENT = '{"test":true}';
+const FILEN_ACCOUNT_AVATAR_STOPS = ["#267EA8", "#2783AC", "#2989B1", "#2B8FB5", "#2D95B9", "#309BBC", "#32A0BF", "#34A5C2", "#36AAC4", "#38AFC6", "#3AB4C8", "#3CB9CA"] as const;
 function createFilenTestSteps(): FilenTestStep[] {
   return [
     { id: "load", label: "Load SDK", status: "pending" },
@@ -641,6 +659,62 @@ const PlayedTimeLabel = memo(function PlayedTimeLabel({ timestamp, style, number
   );
   return <Text numberOfLines={numberOfLines} style={style}>Played {label}</Text>;
 });
+
+const RelativeTimeText = memo(function RelativeTimeText({ timestamp }: { timestamp: number }) {
+  const label = useSyncExternalStore(
+    subscribePlayedClock,
+    () => relativePlayed(timestamp, playedClockNow),
+    () => relativePlayed(timestamp, playedClockNow),
+  );
+  return <Text>{label}</Text>;
+});
+
+function mergeFilenBackupPreferences(current: LibrarySettings, incoming: Record<string, unknown>): LibrarySettings {
+  const valid: Partial<LibrarySettings> = {};
+  if (typeof incoming.mode === "string") {
+    const candidate = normalizeSettings({ ...current, mode: incoming.mode }).mode;
+    if (candidate === incoming.mode) valid.mode = candidate;
+  }
+  if (typeof incoming.layout === "string") {
+    const candidate = normalizeSettings({ ...current, layout: incoming.layout }).layout;
+    if (candidate === incoming.layout) valid.layout = candidate;
+  }
+  if (typeof incoming.sort === "string") {
+    const candidate = normalizeSettings({ ...current, sort: incoming.sort }).sort;
+    if (candidate === incoming.sort) valid.sort = candidate;
+  }
+  if (typeof incoming.ascending === "boolean") valid.ascending = incoming.ascending;
+  if (incoming.fields && typeof incoming.fields === "object" && !Array.isArray(incoming.fields)) {
+    const incomingFields = incoming.fields as Record<string, unknown>;
+    const fields = { ...current.fields };
+    let changed = false;
+    for (const key of Object.keys(current.fields)) {
+      if (Object.prototype.hasOwnProperty.call(incomingFields, key) && typeof incomingFields[key] === "boolean") {
+        fields[key as keyof typeof fields] = incomingFields[key] as boolean;
+        changed = true;
+      }
+    }
+    if (changed) valid.fields = fields;
+  }
+  if (typeof incoming.displayLengthOnThumbnail === "boolean") valid.displayLengthOnThumbnail = incoming.displayLengthOnThumbnail;
+  if (typeof incoming.showHidden === "boolean") valid.showHidden = incoming.showHidden;
+  if (typeof incoming.recognizeNomedia === "boolean") valid.recognizeNomedia = incoming.recognizeNomedia;
+  if (typeof incoming.recycleBin === "boolean") valid.recycleBin = incoming.recycleBin;
+  if (Array.isArray(incoming.extensions)) {
+    const stringExtensions = incoming.extensions.filter((extension): extension is string => typeof extension === "string");
+    const hasValidExtension = stringExtensions.some((extension) => /^[a-z0-9]{1,12}$/.test(extension.replace(/^\./, "").toLowerCase().trim()));
+    if (incoming.extensions.length === 0 || hasValidExtension) {
+      valid.extensions = normalizeSettings({ ...current, extensions: stringExtensions }).extensions;
+    }
+  }
+  return normalizeSettings({ ...current, ...valid });
+}
+
+function formatFilenBackupSavedDate(savedAt: string): string {
+  const date = new Date(savedAt);
+  if (!Number.isFinite(date.getTime())) return "an unknown date";
+  return date.toLocaleDateString(undefined, { day: "numeric", month: "long", year: "numeric" });
+}
 
 function MetadataLine({ items, separator, fallback, style }: { items: VideoMetadataLineItem[]; separator: string; fallback: string; style: React.ComponentProps<typeof Text>["style"] }) {
   return <Text numberOfLines={1} style={style}>{items.length ? items.map((item, index) => <Fragment key={index}>{index ? separator : null}{typeof item === "string" ? item : <PlayedTimeLabel timestamp={item.timestamp} />}</Fragment>) : fallback}</Text>;
@@ -1820,6 +1894,20 @@ export default function HomeScreen() {
   const [filenTwoFactorCode, setFilenTwoFactorCode] = useState("");
   const [filenTestRunning, setFilenTestRunning] = useState(false);
   const [filenTestSteps, setFilenTestSteps] = useState<FilenTestStep[]>([]);
+  const [filenAccountPanelOpen, setFilenAccountPanelOpen] = useState(false);
+  const [filenAccountEmail, setFilenAccountEmail] = useState<string | null>(null);
+  const [filenAccountEmailLoaded, setFilenAccountEmailLoaded] = useState(false);
+  const [filenAccountEmailInput, setFilenAccountEmailInput] = useState("");
+  const [filenAccountPasswordInput, setFilenAccountPasswordInput] = useState("");
+  const [filenAccountTwoFactorInput, setFilenAccountTwoFactorInput] = useState("");
+  const [filenAccountBusy, setFilenAccountBusy] = useState(false);
+  const [filenAccountError, setFilenAccountError] = useState("");
+  const [filenBackupStatus, setFilenBackupStatus] = useState<FilenBackupStatus>({ ...DEFAULT_FILEN_BACKUP_STATUS });
+  const [filenBackupRunning, setFilenBackupRunning] = useState(false);
+  const filenBackupRunningRef = useRef(false);
+  const filenRestoreBusyRef = useRef(false);
+  const [filenRestorePhase, setFilenRestorePhase] = useState<"looking" | "restoring" | null>(null);
+  const [filenRestorePromptOpen, setFilenRestorePromptOpen] = useState(false);
   const [showRecycleBin, setShowRecycleBin] = useState(false);
   const [recycleBinSelectedPaths, setRecycleBinSelectedPaths] = useState<string[]>([]);
   const recycleBinLongPressPathsRef = useRef(new Set<string>());
@@ -1919,6 +2007,7 @@ export default function HomeScreen() {
   const [browsePath, setBrowsePath] = useState<string | null>(null);
   const [autoEnteredSingleRoot, setAutoEnteredSingleRoot] = useState(false);
   const [draft, setDraft] = useState<LibrarySettings>(DEFAULT_SETTINGS);
+  const draftRef = useRef(draft);
   const [lastFolderScanDebug, setLastFolderScanDebug] = useState<FolderScanDebug[]>([]);
   const [lastFolderTap, setLastFolderTap] = useState<{ key: string; videoCount: number; rowCount: number; rowType: string; emptyReason: string }>({ key: "", videoCount: 0, rowCount: 0, rowType: "none", emptyReason: "No folder has been opened this session." });
   const [lastPlayerTap, setLastPlayerTap] = useState<PlayerTapDiagnostic>({ zone: "none", gesture: "unrecognized", controlsBefore: true, controlsAfter: true, handlerRan: false, handler: "No player tap yet" });
@@ -1951,6 +2040,10 @@ export default function HomeScreen() {
     const timer = setTimeout(() => { void NavigationBar.setVisibilityAsync("hidden").catch(() => {}); }, 350);
     return () => clearTimeout(timer);
   }, [selectedVideo]);
+
+  useEffect(() => {
+    draftRef.current = draft;
+  }, [draft]);
 
   const commitLibrary = useCallback((nextVideos: PlayerVideo[], nextFolders: VideoFolder[], nextGrants = grantedFoldersRef.current) => {
     const canonicalVideos = nextVideos.map((video) => ({ ...video, folderPath: video.folderPath ? canonicalFolderKey(video.folderPath) : undefined }));
@@ -1993,6 +2086,22 @@ export default function HomeScreen() {
     }).catch(() => { if (active) setLoaded(true); });
     return () => { active = false; };
   }, []);
+  useEffect(() => {
+    if (!showSettings) return;
+    let active = true;
+    void Promise.all([getStoredFilenAccountEmail(), readFilenBackupStatus()]).then(([email, backupStatus]) => {
+      if (!active) return;
+      setFilenAccountEmail(email);
+      setFilenAccountEmailLoaded(true);
+      setFilenBackupStatus(backupStatus);
+    }).catch(() => {
+      if (!active) return;
+      setFilenAccountEmail(null);
+      setFilenAccountEmailLoaded(true);
+      setFilenBackupStatus({ ...DEFAULT_FILEN_BACKUP_STATUS });
+    });
+    return () => { active = false; };
+  }, [showSettings]);
   useEffect(() => {
     if (!showRecycleBin || !loaded) return;
     let active = true;
@@ -2038,9 +2147,127 @@ export default function HomeScreen() {
     setFilenTwoFactorCode("");
     setFilenTestSteps([]);
   };
+  const closeFilenAccountPanel = () => {
+    setFilenAccountPanelOpen(false);
+    setFilenAccountEmailInput("");
+    setFilenAccountPasswordInput("");
+    setFilenAccountTwoFactorInput("");
+    setFilenAccountError("");
+  };
   const closeSettingsModal = () => {
     closeFilenTestPanel();
+    closeFilenAccountPanel();
+    setFilenAccountEmailLoaded(false);
     setShowSettings(false);
+  };
+  const restoreFilenSettings = async (backup: FilenSettingsBackup) => {
+    if (filenBackupRunningRef.current) {
+      filenRestoreBusyRef.current = false;
+      setFilenRestorePromptOpen(false);
+      Alert.alert("Backup in progress", "Please wait for the current backup to finish, then try restoring again.");
+      return;
+    }
+    filenRestoreBusyRef.current = true;
+    setFilenRestorePromptOpen(false);
+    setFilenRestorePhase("restoring");
+    try {
+      const restoredSettings = mergeFilenBackupPreferences(draftRef.current, backup.preferences);
+      saveSettings(restoredSettings);
+      setDraft(restoredSettings);
+      const status = await recordFilenBackupRestoreStatus(restoredSettings, backup.savedAt);
+      if (status) {
+        setFilenBackupStatus(status);
+      } else {
+        Alert.alert("Settings restored", "Preferences were restored, but the backup status could not be updated. Done may back them up again.");
+      }
+      setNotice("Settings restored from Filen backup");
+    } catch {
+      Alert.alert("Restore failed", "Could not restore the settings backup. Nothing was changed.");
+    } finally {
+      setFilenRestorePhase(null);
+      filenRestoreBusyRef.current = false;
+    }
+  };
+  const findAndPromptFilenRestore = async (silentOnFailure: boolean) => {
+    if (filenRestoreBusyRef.current || filenRestorePromptOpen) return;
+    filenRestoreBusyRef.current = true;
+    setFilenRestorePhase("looking");
+    let backup: FilenSettingsBackup | null;
+    try {
+      backup = await findFilenSettingsBackup();
+    } catch {
+      filenRestoreBusyRef.current = false;
+      setFilenRestorePromptOpen(false);
+      if (!silentOnFailure) Alert.alert("Restore failed", "Couldn't read the settings backup. Nothing was changed.");
+      setFilenRestorePhase(null);
+      return;
+    }
+    setFilenRestorePhase(null);
+    if (!backup) {
+      filenRestoreBusyRef.current = false;
+      setFilenRestorePromptOpen(false);
+      if (!silentOnFailure) Alert.alert("Restore from backup", "No backup found.");
+      return;
+    }
+    filenRestoreBusyRef.current = false;
+    setFilenRestorePromptOpen(true);
+    Alert.alert(
+      "Settings backup found",
+      `A settings backup was found. Saved on ${formatFilenBackupSavedDate(backup.savedAt)}. Restore it?`,
+      [
+        { text: "Restore", onPress: () => { filenRestoreBusyRef.current = true; void restoreFilenSettings(backup); } },
+        { text: "Skip", style: "cancel", onPress: () => { filenRestoreBusyRef.current = false; setFilenRestorePromptOpen(false); } },
+      ],
+      { cancelable: true, onDismiss: () => { filenRestoreBusyRef.current = false; setFilenRestorePromptOpen(false); } },
+    );
+  };
+  const runFilenAccountSignIn = async () => {
+    if (filenAccountBusy) return;
+    const email = filenAccountEmailInput.trim();
+    const password = filenAccountPasswordInput;
+    const twoFactorCode = filenAccountTwoFactorInput.trim();
+    if (!email || !password) {
+      setFilenAccountError("Enter your email and password.");
+      return;
+    }
+    setFilenAccountBusy(true);
+    setFilenAccountError("");
+    let signedIn = false;
+    try {
+      await signInToFilenAccount(email, password, twoFactorCode);
+      setFilenAccountEmail(email);
+      setFilenAccountEmailLoaded(true);
+      closeFilenAccountPanel();
+      signedIn = true;
+    } catch (error) {
+      setFilenAccountError(filenSignInErrorMessage(error));
+    } finally {
+      setFilenAccountEmailInput("");
+      setFilenAccountPasswordInput("");
+      setFilenAccountTwoFactorInput("");
+      setFilenAccountBusy(false);
+      if (signedIn) void findAndPromptFilenRestore(true);
+    }
+  };
+  const runFilenAccountSignOut = async () => {
+    if (filenAccountBusy || filenRestoreBusyRef.current || filenRestorePromptOpen || filenRestorePhase !== null) return;
+    cancelFilenSettingsBackupQueue();
+    setFilenBackupRunning(false);
+    filenBackupRunningRef.current = false;
+    setFilenAccountBusy(true);
+    setFilenAccountError("");
+    try {
+      await signOutFromFilenAccount();
+      await clearFilenBackupStatus().catch(() => {});
+      setFilenBackupStatus({ ...DEFAULT_FILEN_BACKUP_STATUS });
+      setFilenAccountEmail(null);
+      setFilenAccountEmailLoaded(true);
+      closeFilenAccountPanel();
+    } catch {
+      setFilenAccountError("Could not sign out securely. Please try again.");
+    } finally {
+      setFilenAccountBusy(false);
+    }
   };
   const runFilenTest = async () => {
     if (filenTestRunning) return;
@@ -2066,47 +2293,9 @@ export default function HomeScreen() {
     try {
       activeStep = "load";
       updateStep("load", "running");
-      const [bufferModule, processModule] = await Promise.all([import("buffer"), import("process")]);
-      const processDefault = (processModule as unknown as { default?: unknown }).default;
-      Object.assign(globalThis, {
-        global: globalThis,
-        Buffer: bufferModule.Buffer,
-        process: processDefault ?? processModule,
-        IS_EXPO_REACT_NATIVE: true,
-        IS_REACT_NATIVE: true,
-      });
-      const expoCryptoModule = await import("expo-crypto");
-      const existingCrypto = globalThis.crypto as Crypto | undefined;
-      if (!existingCrypto || typeof existingCrypto.getRandomValues !== "function") {
-        const cryptoWithRandomValues = existingCrypto ?? ({} as Crypto);
-        Object.defineProperty(cryptoWithRandomValues, "getRandomValues", {
-          configurable: true,
-          enumerable: true,
-          writable: true,
-          value: expoCryptoModule.getRandomValues,
-        });
-        if (!existingCrypto) {
-          Object.defineProperty(globalThis, "crypto", {
-            configurable: true,
-            enumerable: false,
-            writable: true,
-            value: cryptoWithRandomValues,
-          });
-        }
-      }
-      const cryptoModule = await import("crypto");
-      const cryptoShim = ((cryptoModule as unknown as { default?: unknown }).default ?? cryptoModule) as Record<string, unknown>;
-      if (typeof cryptoShim.randomUUID !== "function") {
-        Object.defineProperty(cryptoShim, "randomUUID", {
-          configurable: true,
-          enumerable: true,
-          writable: true,
-          value: expoCryptoModule.randomUUID,
-        });
-      }
-      const { FilenSDK } = await import("@filen/sdk");
-      sdk = new FilenSDK({ metadataCache: true, connectToSocket: false });
-      payloadBuffer = bufferModule.Buffer.from(FILEN_TEST_FILE_CONTENT, "utf8");
+      const filenRuntime = await loadFilenSDKRuntime();
+      sdk = new filenRuntime.FilenSDK({ metadataCache: true, connectToSocket: false });
+      payloadBuffer = filenRuntime.Buffer.from(FILEN_TEST_FILE_CONTENT, "utf8");
       updateStep("load", "pass", "SDK loaded in React Native mode.");
 
       activeStep = "login";
@@ -3623,7 +3812,35 @@ export default function HomeScreen() {
     <Modal visible={showSettings} animationType="slide" onRequestClose={closeSettingsModal} statusBarTranslucent><SafeAreaView style={styles.modalScreen} edges={["top", "bottom"]}>
       <View style={styles.modalHeader}><Text style={styles.modalTitle}>Settings</Text><Pressable onPress={closeSettingsModal}><Ionicons name="close" size={22} color={C.secondary} /></Pressable></View>
       <ScrollView contentContainerStyle={styles.settingsContent}>
-        <Text style={styles.settingsSectionTitle}>STORAGE</Text>
+        <Pressable accessibilityRole="button" accessibilityLabel={filenAccountEmail ? `Filen account, signed in as ${filenAccountEmail}` : "Sign in to Filen"} style={filenAccountStyles.card} disabled={!filenAccountEmailLoaded || filenAccountBusy} onPress={() => { if (filenAccountPanelOpen) closeFilenAccountPanel(); else { setFilenAccountError(""); setFilenAccountPanelOpen(true); } }}>
+          <View style={filenAccountStyles.avatar}>{FILEN_ACCOUNT_AVATAR_STOPS.map((color, index) => <View key={color} style={[filenAccountStyles.avatarBand, { left: index * 3, backgroundColor: color }]} />)}<Ionicons name="person" size={20} color="#F4FBFD" /></View>
+          {filenAccountEmail ? <View style={filenAccountStyles.cardText}>
+            <Text numberOfLines={1} ellipsizeMode="tail" style={filenAccountStyles.cardTitle}>{filenAccountEmail}</Text>
+            {filenRestorePhase ? <View style={filenAccountStyles.restoreStatus}><ActivityIndicator size="small" color={C.blue} /><Text style={filenAccountStyles.cardSubtitle}>{filenRestorePhase === "looking" ? "Looking for backup…" : "Restoring backup…"}</Text></View> : <Text style={filenAccountStyles.cardSubtitle}>{filenBackupRunning ? "Backing up…" : filenBackupStatus.lastResult === "auth-failed" ? "Backup failed, sign in again" : filenBackupStatus.lastResult === "failed" ? "Backup failed, will retry" : filenBackupStatus.lastSuccessAt ? <>Last backup: <RelativeTimeText timestamp={Date.parse(filenBackupStatus.lastSuccessAt)} /></> : "Signed in"}</Text>}
+          </View> : <Text style={filenAccountStyles.cardTitle}>{filenAccountEmailLoaded ? "Login" : "Checking account…"}</Text>}
+        </Pressable>
+        {filenAccountPanelOpen ? <View style={filenAccountStyles.panel}>
+          {filenAccountEmail ? <>
+            {filenAccountError ? <Text style={filenAccountStyles.error}>{filenAccountError}</Text> : null}
+            <View style={filenAccountStyles.actions}>
+              <Pressable accessibilityRole="button" onPress={closeFilenAccountPanel} disabled={filenAccountBusy}><Text style={styles.cancelText}>Cancel</Text></Pressable>
+              <View style={filenAccountStyles.signedInActionGroup}>
+                <Pressable accessibilityRole="button" style={filenAccountStyles.restoreButton} onPress={() => { void findAndPromptFilenRestore(false); }} disabled={filenAccountBusy || filenRestorePhase !== null || filenBackupRunning || filenRestorePromptOpen}>{filenRestorePhase ? <ActivityIndicator size="small" color={C.blue} /> : null}<Text style={[styles.settingsActionText, filenAccountStyles.restoreButtonText]}>{filenRestorePhase === "looking" ? "Looking…" : filenRestorePhase === "restoring" ? "Restoring…" : "Restore from backup"}</Text></Pressable>
+                <Pressable accessibilityRole="button" style={filenAccountStyles.signOutButton} onPress={() => { void runFilenAccountSignOut(); }} disabled={filenAccountBusy || filenRestorePhase !== null || filenRestorePromptOpen}>{filenAccountBusy ? <ActivityIndicator size="small" color={C.blue} /> : null}<Text style={styles.settingsActionText}>{filenAccountBusy ? "Signing out…" : "Sign out"}</Text></Pressable>
+              </View>
+            </View>
+          </> : <>
+            <TextInput accessibilityLabel="Filen account email" autoCapitalize="none" autoCorrect={false} keyboardType="email-address" editable={!filenAccountBusy} placeholder="Email" placeholderTextColor={C.secondary} value={filenAccountEmailInput} onChangeText={setFilenAccountEmailInput} style={filenAccountStyles.input} />
+            <TextInput accessibilityLabel="Filen account password" secureTextEntry editable={!filenAccountBusy} placeholder="Password" placeholderTextColor={C.secondary} value={filenAccountPasswordInput} onChangeText={setFilenAccountPasswordInput} style={filenAccountStyles.input} />
+            <TextInput accessibilityLabel="Optional Filen two-factor code" autoCapitalize="none" autoCorrect={false} keyboardType="number-pad" maxLength={12} editable={!filenAccountBusy} placeholder="2FA code (optional)" placeholderTextColor={C.secondary} value={filenAccountTwoFactorInput} onChangeText={(value) => setFilenAccountTwoFactorInput(value.replace(/\D/g, ""))} style={filenAccountStyles.input} />
+            {filenAccountError ? <Text style={filenAccountStyles.error}>{filenAccountError}</Text> : null}
+            <View style={filenAccountStyles.actions}>
+              <Pressable accessibilityRole="button" onPress={closeFilenAccountPanel} disabled={filenAccountBusy}><Text style={styles.cancelText}>Cancel</Text></Pressable>
+              <Pressable accessibilityRole="button" style={[filenAccountStyles.signInButton, filenAccountBusy && styles.disabledButton]} onPress={() => { void runFilenAccountSignIn(); }} disabled={filenAccountBusy}>{filenAccountBusy ? <ActivityIndicator size="small" color="#FFFFFF" /> : null}<Text style={filenAccountStyles.signInText}>{filenAccountBusy ? "Signing in…" : "Sign in"}</Text></Pressable>
+            </View>
+          </>}
+        </View> : null}
+        <Text style={[styles.settingsSectionTitle, filenAccountStyles.firstSectionTitle]}>STORAGE</Text>
         <Text style={styles.settingsInfoRow}>{allFilesGranted ? "All files access is granted. The direct scan can search exposed internal, SD-card and USB storage paths." : "All files access is not granted. Device scanning will use Android’s media index and saved folder grants."}</Text>
         {Platform.OS === "android" && Number(Platform.Version) >= 30 ? <Pressable accessibilityRole="button" style={styles.settingsRow} onPress={() => { void openAllFilesAccessSettings(); }}><View style={{ flex: 1 }}><Text style={styles.settingsRowTitle}>{allFilesGranted ? "Review All files access" : "Allow All files access"}</Text><Text style={styles.settingsRowDetail}>Opens Android Settings. Return here to refresh the permission status.</Text></View><Ionicons name="chevron-forward" size={18} color={C.blue} /></Pressable> : Platform.OS === "android" ? <Text style={styles.settingsInfoRow}>Direct All files access requires Android 11 or later.</Text> : null}
         <Pressable accessibilityRole="button" style={styles.settingsRow} onPress={() => { closeSettingsModal(); setTimeout(() => { void scan(true, "Rescanning the library because you requested it."); }, 0); }}><View style={{ flex: 1 }}><Text style={styles.settingsRowTitle}>Rescan now</Text><Text style={styles.settingsRowDetail}>Refresh the saved library from accessible storage.</Text></View><Ionicons name="chevron-forward" size={18} color={C.blue} /></Pressable>
@@ -3674,7 +3891,7 @@ export default function HomeScreen() {
           </> : <Text style={styles.settingsDiagnosticLine}>No folder scan diagnostics yet. Run Add folder to record the latest scan.</Text>}
         </View> : null}
         <Text style={styles.settingsFooterNote}>Preferences and playback history stay on this device.</Text>
-      </ScrollView><View style={styles.modalActions}><Pressable style={styles.cancelButton} onPress={() => { setDraft(data.settings); closeSettingsModal(); }}><Text style={styles.cancelText}>Cancel</Text></Pressable><Pressable style={styles.primaryButton} onPress={() => { saveSettings(normalizeSettings(draft)); closeSettingsModal(); setNotice("Saved successfully"); setTimeout(() => setNotice(""), 1800); }}><Text style={styles.primaryButtonText}>Done</Text></Pressable></View>
+      </ScrollView><View style={styles.modalActions}><Pressable style={[styles.cancelButton, filenRestorePhase === "restoring" && styles.disabledButton]} disabled={filenRestorePhase === "restoring"} onPress={() => { setDraft(data.settings); closeSettingsModal(); }}><Text style={styles.cancelText}>Cancel</Text></Pressable><Pressable style={[styles.primaryButton, filenRestorePhase === "restoring" && styles.disabledButton]} disabled={filenRestorePhase === "restoring"} onPress={() => { const settings = normalizeSettings(draft); saveSettings(settings); closeSettingsModal(); setNotice("Saved successfully"); setTimeout(() => setNotice(""), 1800); if (filenAccountEmail) { setFilenBackupRunning(true); filenBackupRunningRef.current = true; queueFilenSettingsBackup(settings, Constants.expoConfig?.version ?? "", (running, status) => { setFilenBackupRunning(running); filenBackupRunningRef.current = running; if (status) setFilenBackupStatus(status); }); } }}><Text style={styles.primaryButtonText}>Done</Text></Pressable></View>
     </SafeAreaView></Modal>
     <Modal visible={showExtensionRegistry} animationType="slide" onRequestClose={closeExtensionRegistry}>
       <SafeAreaView style={styles.registryScreen} edges={["top", "left", "right", "bottom"]}>
@@ -3698,6 +3915,27 @@ export default function HomeScreen() {
     {selectedVideo ? <PlayerModal key={playerComponentKey ?? selectedVideo.id} video={selectedVideo} resumeAt={data.progress[selectedVideo.id] ?? 0} playlist={playerPlaylist} playerLoop={playerLoop} setPlayerLoop={setPlayerLoop} playerShuffle={playerShuffle} setPlayerShuffle={setPlayerShuffle} isInPictureInPicture={playerInPictureInPicture} onPiPSignal={reportPlayerPipSignal} portraitTopInset={portraitStatusInset} onClose={() => { void ScreenOrientation.unlockAsync().catch(() => {}); setSelectedVideo(null); setPlayerComponentKey(null); resetPlayerPipSignals(); }} onSelect={selectPlayerVideo} onProgress={persistProgress} onPlaybackStarted={markPlayed} onTapDiagnostic={setLastPlayerTap} /> : null}
   </View>;
 }
+
+const filenAccountStyles = StyleSheet.create({
+  firstSectionTitle: { marginTop: 0 },
+  card: { height: 68, flexDirection: "row", alignItems: "center", gap: 10, marginTop: 16, marginHorizontal: 18, marginBottom: 12, paddingHorizontal: 18, borderRadius: 10, backgroundColor: "#1C1D20" },
+  avatar: { width: 36, height: 36, borderRadius: 18, overflow: "hidden", alignItems: "center", justifyContent: "center", backgroundColor: "#2A8FBF" },
+  avatarBand: { position: "absolute", top: 0, bottom: 0, width: 3 },
+  cardText: { flex: 1, minWidth: 0, justifyContent: "center" },
+  cardTitle: { color: "#FFFFFF", fontSize: 16, lineHeight: 20, fontWeight: "700", flexShrink: 1 },
+  cardSubtitle: { color: "#9AA0A6", fontSize: 13, lineHeight: 17, marginTop: 1 },
+  panel: { marginHorizontal: 18, marginBottom: 12, padding: 12, gap: 8, borderRadius: 10, backgroundColor: "#171719", borderWidth: 1, borderColor: "#2A2A2E" },
+  input: { minHeight: 44, borderWidth: 1, borderColor: "#2A2A2E", borderRadius: 8, paddingHorizontal: 11, paddingVertical: 9, color: C.text, backgroundColor: "#101012" },
+  error: { color: "#FF7A84", fontSize: 12, lineHeight: 17 },
+  actions: { flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 18, marginTop: 4 },
+  restoreStatus: { flexDirection: "row", alignItems: "center", gap: 6, marginTop: 1 },
+  signedInActionGroup: { flexDirection: "row", alignItems: "center", gap: 4 },
+  restoreButton: { minHeight: 40, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 4, paddingHorizontal: 2 },
+  restoreButtonText: { fontSize: 12 },
+  signOutButton: { minHeight: 40, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 7, paddingHorizontal: 8 },
+  signInButton: { minHeight: 40, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 7, paddingHorizontal: 14, borderRadius: 8, backgroundColor: C.blue },
+  signInText: { color: "#FFFFFF", fontSize: 13, fontWeight: "700" },
+});
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: C.background },
