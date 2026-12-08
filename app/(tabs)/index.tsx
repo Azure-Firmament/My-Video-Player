@@ -128,8 +128,14 @@ function createFilenTestSteps(): FilenTestStep[] {
   ];
 }
 function safeFilenTestError(error: unknown, secrets: readonly string[]): string {
-  const message = error instanceof Error ? error.message : String(error);
-  return secrets.filter(Boolean).sort((a, b) => b.length - a.length).reduce((safe, secret) => safe.split(secret).join("[redacted]"), message) || "Unknown error";
+  const errorRecord = typeof error === "object" && error !== null ? error as { name?: unknown; message?: unknown; stack?: unknown } : null;
+  const name = typeof errorRecord?.name === "string" && errorRecord.name.length > 0 ? errorRecord.name : "Error";
+  const message = typeof errorRecord?.message === "string" ? errorRecord.message : String(error);
+  const stackLines = typeof errorRecord?.stack === "string" ? errorRecord.stack.split(/\r?\n/).slice(0, 3) : [];
+  const secretsToRedact = secrets.filter(Boolean).sort((a, b) => b.length - a.length);
+  const redact = (value: string) => secretsToRedact.reduce((safe, secret) => safe.replace(new RegExp(secret.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), "[redacted]"), value);
+  const shorten = (value: string, maxLength: number) => value.length > maxLength ? `${value.slice(0, maxLength - 1)}…` : value;
+  return [shorten(redact(`${name}: ${message}`), 180), ...stackLines.map((line) => shorten(redact(line), 120))].join("\n");
 }
 function isNodeOnlyFilenError(message: string): boolean {
   return /(node\.?js|not implemented|readable|stream|buffer|fs-extra|tmpdir|unsupported.*environment)/i.test(message);
@@ -2087,6 +2093,16 @@ export default function HomeScreen() {
             value: cryptoWithRandomValues,
           });
         }
+      }
+      const cryptoModule = await import("crypto");
+      const cryptoShim = ((cryptoModule as unknown as { default?: unknown }).default ?? cryptoModule) as Record<string, unknown>;
+      if (typeof cryptoShim.randomUUID !== "function") {
+        Object.defineProperty(cryptoShim, "randomUUID", {
+          configurable: true,
+          enumerable: true,
+          writable: true,
+          value: expoCryptoModule.randomUUID,
+        });
       }
       const { FilenSDK } = await import("@filen/sdk");
       sdk = new FilenSDK({ metadataCache: true, connectToSocket: false });
