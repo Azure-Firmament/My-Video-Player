@@ -110,6 +110,34 @@ type VideoMetadataLineItem = string | PlayedTimeMetadata;
 type VideoListChip = { key: string; label: string };
 type FolderVideoFinishCount = { directTotal: number; directFinished: number; subtreeTotal: number; subtreeFinished: number };
 const RECYCLE_BIN_DIRECTORY_NAME = ".MyVideoPlayer-Recycle";
+type FilenTestStepId = "load" | "login" | "folder" | "upload" | "readback" | "delete" | "logout";
+type FilenTestStepStatus = "pending" | "running" | "pass" | "fail" | "skipped";
+type FilenTestStep = { id: FilenTestStepId; label: string; status: FilenTestStepStatus; detail?: string };
+const FILEN_TEST_FOLDER_NAME = "My Video Player Backup";
+const FILEN_TEST_FILE_NAME = "test-backup.json";
+const FILEN_TEST_FILE_CONTENT = '{"test":true}';
+function createFilenTestSteps(): FilenTestStep[] {
+  return [
+    { id: "load", label: "Load SDK", status: "pending" },
+    { id: "login", label: "Log in", status: "pending" },
+    { id: "folder", label: "Create or reuse folder", status: "pending" },
+    { id: "upload", label: "Upload test-backup.json", status: "pending" },
+    { id: "readback", label: "Read back and verify", status: "pending" },
+    { id: "delete", label: "Delete test-backup.json", status: "pending" },
+    { id: "logout", label: "Log out and clear SDK instance", status: "pending" },
+  ];
+}
+function safeFilenTestError(error: unknown, secrets: readonly string[]): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return secrets.filter(Boolean).sort((a, b) => b.length - a.length).reduce((safe, secret) => safe.split(secret).join("[redacted]"), message) || "Unknown error";
+}
+function isNodeOnlyFilenError(message: string): boolean {
+  return /(node\.?js|not implemented|readable|stream|buffer|fs-extra|tmpdir|unsupported.*environment)/i.test(message);
+}
+function isFilenTestFileEntry(entry: string): boolean {
+  const normalized = entry.replace(/\\/g, "/");
+  return normalized === FILEN_TEST_FILE_NAME || normalized.endsWith(`/${FILEN_TEST_FILE_NAME}`);
+}
 
 type SideTap = { side: "left" | "right"; controlsBefore: boolean; startPosition: number };
 type SideSeekSequence = { side: "left" | "right"; controlsBefore: boolean; basePosition: number; targetPosition: number; seeks: number };
@@ -1780,6 +1808,12 @@ export default function HomeScreen() {
   const [sortGridWidth, setSortGridWidth] = useState(0);
   const [showSettings, setShowSettings] = useState(false);
   const [settingsDiagnosticsExpanded, setSettingsDiagnosticsExpanded] = useState(false);
+  const [filenTestPanelOpen, setFilenTestPanelOpen] = useState(false);
+  const [filenEmail, setFilenEmail] = useState("");
+  const [filenPassword, setFilenPassword] = useState("");
+  const [filenTwoFactorCode, setFilenTwoFactorCode] = useState("");
+  const [filenTestRunning, setFilenTestRunning] = useState(false);
+  const [filenTestSteps, setFilenTestSteps] = useState<FilenTestStep[]>([]);
   const [showRecycleBin, setShowRecycleBin] = useState(false);
   const [recycleBinSelectedPaths, setRecycleBinSelectedPaths] = useState<string[]>([]);
   const recycleBinLongPressPathsRef = useRef(new Set<string>());
@@ -1991,6 +2025,141 @@ export default function HomeScreen() {
       return next;
     });
   }, []);
+  const closeFilenTestPanel = () => {
+    setFilenTestPanelOpen(false);
+    setFilenEmail("");
+    setFilenPassword("");
+    setFilenTwoFactorCode("");
+    setFilenTestSteps([]);
+  };
+  const closeSettingsModal = () => {
+    closeFilenTestPanel();
+    setShowSettings(false);
+  };
+  const runFilenTest = async () => {
+    if (filenTestRunning) return;
+    const email = filenEmail.trim();
+    const password = filenPassword;
+    const twoFactorCode = filenTwoFactorCode.trim();
+    const secrets = [email, password, twoFactorCode];
+    const folderPath = `/${FILEN_TEST_FOLDER_NAME}`;
+    const filePath = `${folderPath}/${FILEN_TEST_FILE_NAME}`;
+    setFilenTestRunning(true);
+    setFilenTestSteps(createFilenTestSteps());
+
+    let activeStep: FilenTestStepId = "load";
+    let failedStep: FilenTestStepId | null = null;
+    let sdk: import("@filen/sdk").FilenSDK | null = null;
+    let folderUUID: string | null = null;
+    let folderReady = false;
+    let payloadBuffer: import("buffer").Buffer | null = null;
+    const updateStep = (id: FilenTestStepId, status: FilenTestStepStatus, detail?: string) => {
+      setFilenTestSteps((previous) => previous.map((step) => step.id === id ? { ...step, status, detail } : step));
+    };
+
+    try {
+      activeStep = "load";
+      updateStep("load", "running");
+      const [bufferModule, processModule] = await Promise.all([import("buffer"), import("process")]);
+      const processDefault = (processModule as unknown as { default?: unknown }).default;
+      Object.assign(globalThis, {
+        global: globalThis,
+        Buffer: bufferModule.Buffer,
+        process: processDefault ?? processModule,
+        IS_EXPO_REACT_NATIVE: true,
+        IS_REACT_NATIVE: true,
+      });
+      const { FilenSDK } = await import("@filen/sdk");
+      sdk = new FilenSDK({ metadataCache: true, connectToSocket: false });
+      payloadBuffer = bufferModule.Buffer.from(FILEN_TEST_FILE_CONTENT, "utf8");
+      updateStep("load", "pass", "SDK loaded in React Native mode.");
+
+      activeStep = "login";
+      updateStep("login", "running");
+      if (!email || !password) throw new Error("Email and password are required.");
+      await sdk.login({ email, password, twoFactorCode: twoFactorCode || undefined });
+      updateStep("login", "pass");
+
+      activeStep = "folder";
+      updateStep("folder", "running");
+      folderUUID = await sdk.fs().mkdir({ path: folderPath });
+      folderReady = true;
+      updateStep("folder", "pass", "Folder created or reused.");
+
+      activeStep = "upload";
+      updateStep("upload", "running");
+      if (!folderUUID || !payloadBuffer) throw new Error("The backup folder or test content is unavailable.");
+      const oldEntries = await sdk.fs().readdir({ path: folderPath });
+      if (oldEntries.some(isFilenTestFileEntry)) await sdk.fs().unlink({ path: filePath, permanent: true });
+      try {
+        await sdk.fs().writeFile({ path: filePath, content: payloadBuffer });
+        updateStep("upload", "pass");
+      } catch (writeError) {
+        const writeMessage = safeFilenTestError(writeError, secrets);
+        if (!isNodeOnlyFilenError(writeMessage)) throw writeError;
+        try {
+          const partialEntries = await sdk.fs().readdir({ path: folderPath });
+          if (partialEntries.some(isFilenTestFileEntry)) await sdk.fs().unlink({ path: filePath, permanent: true });
+          const { Readable } = await import("stream");
+          await sdk.cloud().uploadLocalFileStream({
+            source: Readable.from([payloadBuffer]),
+            parent: folderUUID,
+            name: FILEN_TEST_FILE_NAME,
+          });
+          updateStep("upload", "pass", `fs().writeFile failed: ${writeMessage}; cloud stream fallback succeeded.`);
+        } catch (fallbackError) {
+          throw new Error(`fs().writeFile failed: ${writeMessage}; cloud stream fallback failed: ${safeFilenTestError(fallbackError, secrets)}`);
+        }
+      }
+
+      activeStep = "readback";
+      updateStep("readback", "running");
+      const returnedContent = await sdk.fs().readFile({ path: filePath });
+      const returnedText = returnedContent.toString("utf8");
+      if (returnedText !== FILEN_TEST_FILE_CONTENT) throw new Error(`Content mismatch: received ${returnedText}`);
+      updateStep("readback", "pass", "Downloaded content matches exactly.");
+    } catch (error) {
+      failedStep = activeStep;
+      updateStep(activeStep, "fail", safeFilenTestError(error, secrets));
+    } finally {
+      const failedLabel = failedStep ? createFilenTestSteps().find((step) => step.id === failedStep)?.label : undefined;
+      setFilenTestSteps((previous) => previous.map((step) => {
+        if (step.status !== "pending" || step.id === "delete" || step.id === "logout") return step;
+        return { ...step, status: "skipped", detail: failedLabel ? `Not run after ${failedLabel} failed.` : "Not reached." };
+      }));
+
+      if (sdk && folderReady) {
+        updateStep("delete", "running");
+        try {
+          const remainingEntries = await sdk.fs().readdir({ path: folderPath });
+          if (remainingEntries.some(isFilenTestFileEntry)) await sdk.fs().unlink({ path: filePath, permanent: true });
+          updateStep("delete", "pass", "Test file removed permanently, or no test file remained.");
+        } catch (error) {
+          updateStep("delete", "fail", safeFilenTestError(error, secrets));
+        }
+      } else {
+        updateStep("delete", "skipped", "No backup folder was available for cleanup.");
+      }
+
+      updateStep("logout", "running");
+      if (sdk) {
+        try {
+          sdk.logout();
+          updateStep("logout", "pass", "SDK session cleared from memory.");
+        } catch (error) {
+          updateStep("logout", "fail", safeFilenTestError(error, secrets));
+        }
+      } else {
+        updateStep("logout", "pass", "No SDK instance remained.");
+      }
+      sdk = null;
+      folderUUID = null;
+      payloadBuffer = null;
+      setFilenPassword("");
+      setFilenTwoFactorCode("");
+      setFilenTestRunning(false);
+    }
+  };
   const persistProgress = useCallback((item: PlayerVideo, seconds: number, _duration: number, force = false) => {
     if (!force && Math.floor(seconds) % 5 !== 0) return;
     setData((previous) => {
@@ -3111,7 +3280,7 @@ export default function HomeScreen() {
   };
   const restoreDefaultExtensions = () => Alert.alert("Restore default extensions?", "Your custom extension list will be replaced with the default video extensions.", [{ text: "Cancel", style: "cancel" }, { text: "Restore", onPress: () => { updateExtensionsImmediately([...STANDARD_EXTENSIONS]); setSelectedExtensions([]); } }]);
   const openRecycleBin = () => {
-    setShowSettings(false);
+    closeSettingsModal();
     setRecycleBinSelectedPaths([]);
     recycleBinLongPressPathsRef.current.clear();
     setRecycleBinNotice("");
@@ -3242,7 +3411,7 @@ export default function HomeScreen() {
       if (file.canceled || !file.assets[0]) return;
       const text = await FileSystem.readAsStringAsync(file.assets[0].uri);
       const settings = normalizeSettings(JSON.parse(text));
-      saveSettings(settings); setDraft(settings); setShowSettings(false); setNotice("Settings imported on this device");
+      saveSettings(settings); setDraft(settings); closeSettingsModal(); setNotice("Settings imported on this device");
     } catch (error) { Alert.alert("Import failed", error instanceof Error ? error.message : "Choose a valid My Video Player settings JSON file."); }
   };
   const showFileSortDiagnostics = !folderMode && (currentFolder !== null || !folderView);
@@ -3416,13 +3585,13 @@ export default function HomeScreen() {
       </View></View>
     </Modal>
 
-    <Modal visible={showSettings} animationType="slide" onRequestClose={() => setShowSettings(false)} statusBarTranslucent><SafeAreaView style={styles.modalScreen} edges={["top", "bottom"]}>
-      <View style={styles.modalHeader}><Text style={styles.modalTitle}>Settings</Text><Pressable onPress={() => setShowSettings(false)}><Ionicons name="close" size={22} color={C.secondary} /></Pressable></View>
+    <Modal visible={showSettings} animationType="slide" onRequestClose={closeSettingsModal} statusBarTranslucent><SafeAreaView style={styles.modalScreen} edges={["top", "bottom"]}>
+      <View style={styles.modalHeader}><Text style={styles.modalTitle}>Settings</Text><Pressable onPress={closeSettingsModal}><Ionicons name="close" size={22} color={C.secondary} /></Pressable></View>
       <ScrollView contentContainerStyle={styles.settingsContent}>
         <Text style={styles.settingsSectionTitle}>STORAGE</Text>
         <Text style={styles.settingsInfoRow}>{allFilesGranted ? "All files access is granted. The direct scan can search exposed internal, SD-card and USB storage paths." : "All files access is not granted. Device scanning will use Android’s media index and saved folder grants."}</Text>
         {Platform.OS === "android" && Number(Platform.Version) >= 30 ? <Pressable accessibilityRole="button" style={styles.settingsRow} onPress={() => { void openAllFilesAccessSettings(); }}><View style={{ flex: 1 }}><Text style={styles.settingsRowTitle}>{allFilesGranted ? "Review All files access" : "Allow All files access"}</Text><Text style={styles.settingsRowDetail}>Opens Android Settings. Return here to refresh the permission status.</Text></View><Ionicons name="chevron-forward" size={18} color={C.blue} /></Pressable> : Platform.OS === "android" ? <Text style={styles.settingsInfoRow}>Direct All files access requires Android 11 or later.</Text> : null}
-        <Pressable accessibilityRole="button" style={styles.settingsRow} onPress={() => { setShowSettings(false); setTimeout(() => { void scan(true, "Rescanning the library because you requested it."); }, 0); }}><View style={{ flex: 1 }}><Text style={styles.settingsRowTitle}>Rescan now</Text><Text style={styles.settingsRowDetail}>Refresh the saved library from accessible storage.</Text></View><Ionicons name="chevron-forward" size={18} color={C.blue} /></Pressable>
+        <Pressable accessibilityRole="button" style={styles.settingsRow} onPress={() => { closeSettingsModal(); setTimeout(() => { void scan(true, "Rescanning the library because you requested it."); }, 0); }}><View style={{ flex: 1 }}><Text style={styles.settingsRowTitle}>Rescan now</Text><Text style={styles.settingsRowDetail}>Refresh the saved library from accessible storage.</Text></View><Ionicons name="chevron-forward" size={18} color={C.blue} /></Pressable>
         <Pressable accessibilityRole="button" style={styles.settingsRow} onPress={openExtensionRegistry}><View style={{ flex: 1 }}><Text style={styles.settingsRowTitle}>File extensions</Text><Text style={styles.settingsRowDetail}>Select file extensions for folder scanning.</Text></View><Ionicons name="chevron-forward" size={18} color={C.blue} /></Pressable>
 
         <Text style={styles.settingsSectionTitle}>RECYCLE BIN</Text>
@@ -3436,8 +3605,20 @@ export default function HomeScreen() {
         <View style={styles.settingsRow}><View style={{ flex: 1 }}><Text style={styles.settingsRowTitle}>Import settings</Text><Text style={styles.settingsRowDetail}>Restore preferences from a My Video Player JSON file</Text></View><Pressable accessibilityRole="button" style={styles.settingsTextActionHitArea} onPress={() => void importSettings()}><Text style={styles.settingsActionText}>Import</Text></Pressable></View>
         <View style={styles.settingsRow}><View style={{ flex: 1 }}><Text style={styles.settingsRowTitle}>Export settings</Text><Text style={styles.settingsRowDetail}>Share a backup of these preferences</Text></View><Pressable accessibilityRole="button" style={styles.settingsTextActionHitArea} onPress={() => void exportSettings()}><Text style={styles.settingsActionText}>Export</Text></Pressable></View>
 
-        <Pressable accessibilityRole="button" accessibilityState={{ expanded: settingsDiagnosticsExpanded }} style={styles.settingsSectionHeader} onPress={() => setSettingsDiagnosticsExpanded((expanded) => !expanded)}><Text style={styles.settingsSectionHeading}>DIAGNOSTICS</Text><Ionicons name="chevron-forward" size={18} color={C.secondary} style={settingsDiagnosticsExpanded ? styles.settingsChevronExpanded : undefined} /></Pressable>
+        <Pressable accessibilityRole="button" accessibilityState={{ expanded: settingsDiagnosticsExpanded }} style={styles.settingsSectionHeader} onPress={() => { if (settingsDiagnosticsExpanded) closeFilenTestPanel(); setSettingsDiagnosticsExpanded((expanded) => !expanded); }}><Text style={styles.settingsSectionHeading}>DIAGNOSTICS</Text><Ionicons name="chevron-forward" size={18} color={C.secondary} style={settingsDiagnosticsExpanded ? styles.settingsChevronExpanded : undefined} /></Pressable>
         {settingsDiagnosticsExpanded ? <View style={styles.settingsDiagnosticContent}>
+          <Pressable accessibilityRole="button" accessibilityState={{ expanded: filenTestPanelOpen }} style={styles.settingsRow} onPress={() => { if (filenTestPanelOpen) closeFilenTestPanel(); else { setFilenEmail(""); setFilenPassword(""); setFilenTwoFactorCode(""); setFilenTestSteps([]); setFilenTestPanelOpen(true); } }}><View style={{ flex: 1 }}><Text style={styles.settingsRowTitle}>Filen test (temporary)</Text><Text style={styles.settingsRowDetail}>Check sign-in, backup upload, read-back and cleanup.</Text></View><Ionicons name="chevron-forward" size={18} color={C.blue} /></Pressable>
+          {filenTestPanelOpen ? <View style={{ marginTop: 8, marginBottom: 12, padding: 12, borderRadius: 10, backgroundColor: "#171719", borderWidth: 1, borderColor: "#2A2A2E" }}>
+            <Text style={styles.settingsDiagnosticLine}>Credentials are used only for this run and are not saved.</Text>
+            <TextInput accessibilityLabel="Filen email" autoCapitalize="none" autoCorrect={false} keyboardType="email-address" editable={!filenTestRunning} placeholder="Email" placeholderTextColor={C.secondary} value={filenEmail} onChangeText={setFilenEmail} style={{ marginTop: 8, borderWidth: 1, borderColor: "#2A2A2E", borderRadius: 8, paddingHorizontal: 11, paddingVertical: 9, color: C.text, backgroundColor: "#101012" }} />
+            <TextInput accessibilityLabel="Filen password" secureTextEntry editable={!filenTestRunning} placeholder="Password" placeholderTextColor={C.secondary} value={filenPassword} onChangeText={setFilenPassword} style={{ marginTop: 8, borderWidth: 1, borderColor: "#2A2A2E", borderRadius: 8, paddingHorizontal: 11, paddingVertical: 9, color: C.text, backgroundColor: "#101012" }} />
+            <TextInput accessibilityLabel="Optional Filen two-factor code" autoCapitalize="none" autoCorrect={false} editable={!filenTestRunning} placeholder="2FA code (optional)" placeholderTextColor={C.secondary} value={filenTwoFactorCode} onChangeText={setFilenTwoFactorCode} style={{ marginTop: 8, borderWidth: 1, borderColor: "#2A2A2E", borderRadius: 8, paddingHorizontal: 11, paddingVertical: 9, color: C.text, backgroundColor: "#101012" }} />
+            <View style={{ flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 18, marginTop: 12 }}>
+              <Pressable accessibilityRole="button" onPress={closeFilenTestPanel} disabled={filenTestRunning}><Text style={[styles.settingsActionText, filenTestRunning ? { opacity: 0.5 } : undefined]}>Close</Text></Pressable>
+              <Pressable accessibilityRole="button" onPress={() => { void runFilenTest(); }} disabled={filenTestRunning}><Text style={[styles.settingsActionText, filenTestRunning ? { opacity: 0.5 } : undefined]}>{filenTestRunning ? "Running…" : "Run test"}</Text></Pressable>
+            </View>
+            {filenTestSteps.map((step) => <Text key={step.id} style={styles.settingsDiagnosticLine}>{step.label}: {step.status.toUpperCase()}{step.detail ? ` — ${step.detail}` : ""}</Text>)}
+          </View> : null}
           <Text style={styles.settingsDiagnosticLabel}>Player tap diagnostics</Text>
           <Text style={styles.settingsDiagnosticLine}>Zone: {lastPlayerTap.zone} · gesture: {lastPlayerTap.gesture} · controls: {lastPlayerTap.controlsBefore ? "visible" : "hidden"} → {lastPlayerTap.controlsAfter ? "visible" : "hidden"} · handler {lastPlayerTap.handlerRan ? "ran" : "did not run"} ({lastPlayerTap.handler})</Text>
           <Text style={styles.settingsDiagnosticLine}>PiP: {playerPipDiagnostic.lastEvent} at {playerPipDiagnostic.eventTime} · window {Math.round(playerPipDiagnostic.windowWidth)}×{Math.round(playerPipDiagnostic.windowHeight)} · screen {Math.round(playerPipDiagnostic.screenWidth)}×{Math.round(playerPipDiagnostic.screenHeight)} · isInPip: {playerInPictureInPicture ? "yes" : "no"}</Text>
@@ -3458,7 +3639,7 @@ export default function HomeScreen() {
           </> : <Text style={styles.settingsDiagnosticLine}>No folder scan diagnostics yet. Run Add folder to record the latest scan.</Text>}
         </View> : null}
         <Text style={styles.settingsFooterNote}>Preferences and playback history stay on this device.</Text>
-      </ScrollView><View style={styles.modalActions}><Pressable style={styles.cancelButton} onPress={() => { setDraft(data.settings); setShowSettings(false); }}><Text style={styles.cancelText}>Cancel</Text></Pressable><Pressable style={styles.primaryButton} onPress={() => { saveSettings(normalizeSettings(draft)); setShowSettings(false); setNotice("Saved successfully"); setTimeout(() => setNotice(""), 1800); }}><Text style={styles.primaryButtonText}>Done</Text></Pressable></View>
+      </ScrollView><View style={styles.modalActions}><Pressable style={styles.cancelButton} onPress={() => { setDraft(data.settings); closeSettingsModal(); }}><Text style={styles.cancelText}>Cancel</Text></Pressable><Pressable style={styles.primaryButton} onPress={() => { saveSettings(normalizeSettings(draft)); closeSettingsModal(); setNotice("Saved successfully"); setTimeout(() => setNotice(""), 1800); }}><Text style={styles.primaryButtonText}>Done</Text></Pressable></View>
     </SafeAreaView></Modal>
     <Modal visible={showExtensionRegistry} animationType="slide" onRequestClose={closeExtensionRegistry}>
       <SafeAreaView style={styles.registryScreen} edges={["top", "left", "right", "bottom"]}>
