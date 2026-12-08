@@ -86,6 +86,9 @@ importers:
       expo-constants:
         specifier: ~58.0.16
         version: 58.0.16(expo@58.1.0)(react-native@0.88.1(@babel/core@7.28.5)(@react-native/metro-config@0.88.1(@babel/core@7.28.5))(@types/react@19.3.2)(react@19.3.0))(typescript@6.0.3)
+      expo-crypto:
+        specifier: ~58.0.9
+        version: 58.0.9(expo@58.1.0)
       expo-document-picker:
         specifier: ~58.0.5
         version: 58.0.5(expo@58.1.0)
@@ -3632,6 +3635,11 @@ packages:
     peerDependencies:
       expo: '*'
       react-native: '*'
+
+  expo-crypto@58.0.9:
+    resolution: {integrity: sha512-+3IFQfHZKpGBxdtKQuCGB24HfnL7ZPq1HAVTjlO5LXwu+cqt4dvgRIDrCs07HPMj+a+ZRQnVrKDbXoo1Yq+PxQ==}
+    peerDependencies:
+      expo: '*'
 
   expo-document-picker@58.0.5:
     resolution: {integrity: sha512-DHv8GhjDwu2BbDWhV2j52iaqwWsA9P7n5nAwreiKRGQSxv0wpF/C0Cqpqj1B72io8E2KXddwxxKPWVPlV/kgtA==}
@@ -8068,7 +8076,9 @@ snapshots:
       metro-runtime: 0.87.1
     transitivePeerDependencies:
       - '@babel/core'
+      - bufferutil
       - supports-color
+      - utf-8-validate
 
   '@react-native/normalize-colors@0.74.89': {}
 
@@ -9834,6 +9844,10 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
       - typescript
+
+  expo-crypto@58.0.9(expo@58.1.0):
+    dependencies:
+      expo: 58.1.0(@babel/core@7.28.5)(@expo/dom-webview@58.0.2)(@expo/metro-runtime@58.0.17)(expo-router@58.0.33)(react-dom@19.3.0(react@19.3.0))(react-native-web@0.21.4(react-dom@19.3.0(react@19.3.0))(react@19.3.0))(react-native-worklets@0.13.0(@babel/core@7.28.5)(@react-native/metro-config@0.88.1(@babel/core@7.28.5))(react-native@0.88.1(@babel/core@7.28.5)(@react-native/metro-config@0.88.1(@babel/core@7.28.5))(@types/react@19.3.2)(react@19.3.0))(react@19.3.0))(react-native@0.88.1(@babel/core@7.28.5)(@react-native/metro-config@0.88.1(@babel/core@7.28.5))(@types/react@19.3.2)(react@19.3.0))(react@19.3.0)(typescript@6.0.3)
 
   expo-document-picker@58.0.5(expo@58.1.0):
     dependencies:

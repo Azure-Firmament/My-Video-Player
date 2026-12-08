@@ -2069,6 +2069,25 @@ export default function HomeScreen() {
         IS_EXPO_REACT_NATIVE: true,
         IS_REACT_NATIVE: true,
       });
+      const expoCryptoModule = await import("expo-crypto");
+      const existingCrypto = globalThis.crypto as Crypto | undefined;
+      if (!existingCrypto || typeof existingCrypto.getRandomValues !== "function") {
+        const cryptoWithRandomValues = existingCrypto ?? ({} as Crypto);
+        Object.defineProperty(cryptoWithRandomValues, "getRandomValues", {
+          configurable: true,
+          enumerable: true,
+          writable: true,
+          value: expoCryptoModule.getRandomValues,
+        });
+        if (!existingCrypto) {
+          Object.defineProperty(globalThis, "crypto", {
+            configurable: true,
+            enumerable: false,
+            writable: true,
+            value: cryptoWithRandomValues,
+          });
+        }
+      }
       const { FilenSDK } = await import("@filen/sdk");
       sdk = new FilenSDK({ metadataCache: true, connectToSocket: false });
       payloadBuffer = bufferModule.Buffer.from(FILEN_TEST_FILE_CONTENT, "utf8");
