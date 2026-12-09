@@ -21,6 +21,7 @@ import {
   BackHandler,
   Dimensions,
   FlatList,
+  KeyboardAvoidingView,
   Modal,
   StatusBar as NativeStatusBar,
   Platform,
@@ -81,10 +82,11 @@ import {
   cancelFilenSettingsBackupQueue,
   clearFilenBackupStatus,
   DEFAULT_FILEN_BACKUP_STATUS,
+  createFilenSignInTimingSession,
   findFilenSettingsBackup,
   filenSignInErrorMessage,
+  finalizeFilenSignInTiming,
   getStoredFilenAccountEmail,
-  loadFilenSDKRuntime,
   queueFilenSettingsBackup,
   recordFilenBackupRestoreStatus,
   readFilenBackupStatus,
@@ -92,6 +94,7 @@ import {
   signOutFromFilenAccount,
   type FilenBackupStatus,
   type FilenSettingsBackup,
+  type FilenSignInTiming,
 } from "@/lib/filen-account";
 import { addPipActionListener, addTransferProgressListener, cancelTransfer, captureVideoFrame, checkConflicts, clearPipActions, configureLegacyPictureInPicture, createFolder, deleteEntries, getAllFilesStorageRoots, isAllFilesAccessGranted, openAllFilesAccessSettings, renameEntry, setPipActions, transferEntries, type PipActionEvent, type TransferConflictPolicy, type TransferMode, type TransferProgressEvent } from "@/modules/all-files-access";
 import DestinationBrowser, { FolderShape } from "@/components/DestinationBrowser";
@@ -104,6 +107,25 @@ const QUICK_SPEED_COLLAPSE_MS = 1500;
 const ZOOM_LABEL_HIDE_MS = 1000;
 const QUICK_SPEED_STEPS = [0.25, 0.5, 1, 1.5, 2, 2.5, 3, 4] as const;
 const QUICK_SPEED_START_INDEX = QUICK_SPEED_STEPS.indexOf(2);
+
+function formatFilenSignInTimingValue(milliseconds: number | null): string {
+  return milliseconds === null ? "—" : `${(milliseconds / 1000).toFixed(1)}s`;
+}
+
+function formatFilenSignInTiming(timing: FilenSignInTiming | null): string {
+  if (!timing) return "No sign-in yet";
+  const parts = [
+    `SDK/polyfills ${formatFilenSignInTimingValue(timing.sdkRuntimeMs)}`,
+    `instance ${formatFilenSignInTimingValue(timing.sdkInstanceMs)}`,
+    `login ${formatFilenSignInTimingValue(timing.loginMs)}`,
+    `network ${timing.loginRequestCount} req/${formatFilenSignInTimingValue(timing.loginNetworkMs)}`,
+    `login−network ${formatFilenSignInTimingValue(timing.loginLocalEstimateMs)}`,
+    `post-login ${formatFilenSignInTimingValue(timing.postLoginMs)}`,
+    `total ${formatFilenSignInTimingValue(timing.totalMs)}`,
+  ];
+  if (timing.authVersion !== null) parts.push(`Auth version: ${timing.authVersion}`);
+  return parts.join(" · ");
+}
 
 type PlayerTapDiagnostic = {
   zone: "left" | "middle" | "right" | "none";
@@ -127,42 +149,7 @@ type VideoMetadataLineItem = string | PlayedTimeMetadata;
 type VideoListChip = { key: string; label: string };
 type FolderVideoFinishCount = { directTotal: number; directFinished: number; subtreeTotal: number; subtreeFinished: number };
 const RECYCLE_BIN_DIRECTORY_NAME = ".MyVideoPlayer-Recycle";
-type FilenTestStepId = "load" | "login" | "folder" | "upload" | "readback" | "delete" | "logout";
-type FilenTestStepStatus = "pending" | "running" | "pass" | "fail" | "skipped";
-type FilenTestStep = { id: FilenTestStepId; label: string; status: FilenTestStepStatus; detail?: string };
-const FILEN_TEST_FOLDER_NAME = "My Video Player Backup";
-const FILEN_TEST_FILE_NAME = "test-backup.json";
-const FILEN_TEST_FILE_CONTENT = '{"test":true}';
 const FILEN_ACCOUNT_AVATAR_STOPS = ["#267EA8", "#2783AC", "#2989B1", "#2B8FB5", "#2D95B9", "#309BBC", "#32A0BF", "#34A5C2", "#36AAC4", "#38AFC6", "#3AB4C8", "#3CB9CA"] as const;
-function createFilenTestSteps(): FilenTestStep[] {
-  return [
-    { id: "load", label: "Load SDK", status: "pending" },
-    { id: "login", label: "Log in", status: "pending" },
-    { id: "folder", label: "Create or reuse folder", status: "pending" },
-    { id: "upload", label: "Upload test-backup.json", status: "pending" },
-    { id: "readback", label: "Read back and verify", status: "pending" },
-    { id: "delete", label: "Delete test-backup.json", status: "pending" },
-    { id: "logout", label: "Log out and clear SDK instance", status: "pending" },
-  ];
-}
-function safeFilenTestError(error: unknown, secrets: readonly string[]): string {
-  const errorRecord = typeof error === "object" && error !== null ? error as { name?: unknown; message?: unknown; stack?: unknown } : null;
-  const name = typeof errorRecord?.name === "string" && errorRecord.name.length > 0 ? errorRecord.name : "Error";
-  const message = typeof errorRecord?.message === "string" ? errorRecord.message : String(error);
-  const stackLines = typeof errorRecord?.stack === "string" ? errorRecord.stack.split(/\r?\n/).slice(0, 3) : [];
-  const secretsToRedact = secrets.filter(Boolean).sort((a, b) => b.length - a.length);
-  const redact = (value: string) => secretsToRedact.reduce((safe, secret) => safe.replace(new RegExp(secret.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), "[redacted]"), value);
-  const shorten = (value: string, maxLength: number) => value.length > maxLength ? `${value.slice(0, maxLength - 1)}…` : value;
-  return [shorten(redact(`${name}: ${message}`), 180), ...stackLines.map((line) => shorten(redact(line), 120))].join("\n");
-}
-function isNodeOnlyFilenError(message: string): boolean {
-  return /(node\.?js|not implemented|readable|stream|buffer|fs-extra|tmpdir|unsupported.*environment)/i.test(message);
-}
-function isFilenTestFileEntry(entry: string): boolean {
-  const normalized = entry.replace(/\\/g, "/");
-  return normalized === FILEN_TEST_FILE_NAME || normalized.endsWith(`/${FILEN_TEST_FILE_NAME}`);
-}
-
 type SideTap = { side: "left" | "right"; controlsBefore: boolean; startPosition: number };
 type SideSeekSequence = { side: "left" | "right"; controlsBefore: boolean; basePosition: number; targetPosition: number; seeks: number };
 
@@ -1888,20 +1875,18 @@ export default function HomeScreen() {
   const [sortGridWidth, setSortGridWidth] = useState(0);
   const [showSettings, setShowSettings] = useState(false);
   const [settingsDiagnosticsExpanded, setSettingsDiagnosticsExpanded] = useState(false);
-  const [filenTestPanelOpen, setFilenTestPanelOpen] = useState(false);
-  const [filenEmail, setFilenEmail] = useState("");
-  const [filenPassword, setFilenPassword] = useState("");
-  const [filenTwoFactorCode, setFilenTwoFactorCode] = useState("");
-  const [filenTestRunning, setFilenTestRunning] = useState(false);
-  const [filenTestSteps, setFilenTestSteps] = useState<FilenTestStep[]>([]);
   const [filenAccountPanelOpen, setFilenAccountPanelOpen] = useState(false);
   const [filenAccountEmail, setFilenAccountEmail] = useState<string | null>(null);
   const [filenAccountEmailLoaded, setFilenAccountEmailLoaded] = useState(false);
   const [filenAccountEmailInput, setFilenAccountEmailInput] = useState("");
   const [filenAccountPasswordInput, setFilenAccountPasswordInput] = useState("");
   const [filenAccountTwoFactorInput, setFilenAccountTwoFactorInput] = useState("");
+  const [filenSignInPageOpen, setFilenSignInPageOpen] = useState(false);
+  const [filenAccountPasswordVisible, setFilenAccountPasswordVisible] = useState(false);
   const [filenAccountBusy, setFilenAccountBusy] = useState(false);
   const [filenAccountError, setFilenAccountError] = useState("");
+  const [filenSignInTiming, setFilenSignInTiming] = useState<FilenSignInTiming | null>(null);
+  const [filenSignInElapsedSeconds, setFilenSignInElapsedSeconds] = useState(0);
   const [filenBackupStatus, setFilenBackupStatus] = useState<FilenBackupStatus>({ ...DEFAULT_FILEN_BACKUP_STATUS });
   const [filenBackupRunning, setFilenBackupRunning] = useState(false);
   const filenBackupRunningRef = useRef(false);
@@ -2030,6 +2015,12 @@ export default function HomeScreen() {
   const modalVisibilityKey = [showView, showSettings, showRecycleBin, showExtensionRegistry, showAddExtension, batchRenameOpen, deleteTargets.length > 0, Boolean(renameRequest), Boolean(destinationRequest), Boolean(transferConflict), Boolean(transferProgress)].join("|");
 
   useEffect(() => {
+    if (!filenAccountBusy || !filenSignInPageOpen) return;
+    const interval = setInterval(() => setFilenSignInElapsedSeconds((seconds) => seconds + 1), 1000);
+    return () => clearInterval(interval);
+  }, [filenAccountBusy, filenSignInPageOpen]);
+
+  useEffect(() => {
     if (Platform.OS !== "android") return;
     const timer = setTimeout(() => { void NavigationBar.setVisibilityAsync("hidden").catch(() => {}); }, 350);
     return () => clearTimeout(timer);
@@ -2140,22 +2131,20 @@ export default function HomeScreen() {
       return next;
     });
   }, []);
-  const closeFilenTestPanel = () => {
-    setFilenTestPanelOpen(false);
-    setFilenEmail("");
-    setFilenPassword("");
-    setFilenTwoFactorCode("");
-    setFilenTestSteps([]);
-  };
   const closeFilenAccountPanel = () => {
     setFilenAccountPanelOpen(false);
     setFilenAccountEmailInput("");
     setFilenAccountPasswordInput("");
     setFilenAccountTwoFactorInput("");
     setFilenAccountError("");
+    setFilenSignInPageOpen(false);
+    setFilenAccountPasswordVisible(false);
+  };
+  const closeFilenSignInPage = () => {
+    if (filenAccountBusy) return;
+    closeFilenAccountPanel();
   };
   const closeSettingsModal = () => {
-    closeFilenTestPanel();
     closeFilenAccountPanel();
     setFilenAccountEmailLoaded(false);
     setShowSettings(false);
@@ -2230,11 +2219,13 @@ export default function HomeScreen() {
       setFilenAccountError("Enter your email and password.");
       return;
     }
+    const timingSession = createFilenSignInTimingSession();
+    setFilenSignInElapsedSeconds(0);
     setFilenAccountBusy(true);
     setFilenAccountError("");
     let signedIn = false;
     try {
-      await signInToFilenAccount(email, password, twoFactorCode);
+      await signInToFilenAccount(email, password, twoFactorCode, timingSession);
       setFilenAccountEmail(email);
       setFilenAccountEmailLoaded(true);
       closeFilenAccountPanel();
@@ -2245,8 +2236,15 @@ export default function HomeScreen() {
       setFilenAccountEmailInput("");
       setFilenAccountPasswordInput("");
       setFilenAccountTwoFactorInput("");
+      setFilenAccountPasswordVisible(false);
       setFilenAccountBusy(false);
-      if (signedIn) void findAndPromptFilenRestore(true);
+      if (signedIn) {
+        void findAndPromptFilenRestore(true).finally(() => {
+          setFilenSignInTiming(finalizeFilenSignInTiming(timingSession));
+        });
+      } else {
+        setFilenSignInTiming(finalizeFilenSignInTiming(timingSession));
+      }
     }
   };
   const runFilenAccountSignOut = async () => {
@@ -2267,121 +2265,6 @@ export default function HomeScreen() {
       setFilenAccountError("Could not sign out securely. Please try again.");
     } finally {
       setFilenAccountBusy(false);
-    }
-  };
-  const runFilenTest = async () => {
-    if (filenTestRunning) return;
-    const email = filenEmail.trim();
-    const password = filenPassword;
-    const twoFactorCode = filenTwoFactorCode.trim();
-    const secrets = [email, password, twoFactorCode];
-    const folderPath = `/${FILEN_TEST_FOLDER_NAME}`;
-    const filePath = `${folderPath}/${FILEN_TEST_FILE_NAME}`;
-    setFilenTestRunning(true);
-    setFilenTestSteps(createFilenTestSteps());
-
-    let activeStep: FilenTestStepId = "load";
-    let failedStep: FilenTestStepId | null = null;
-    let sdk: import("@filen/sdk").FilenSDK | null = null;
-    let folderUUID: string | null = null;
-    let folderReady = false;
-    let payloadBuffer: import("buffer").Buffer | null = null;
-    const updateStep = (id: FilenTestStepId, status: FilenTestStepStatus, detail?: string) => {
-      setFilenTestSteps((previous) => previous.map((step) => step.id === id ? { ...step, status, detail } : step));
-    };
-
-    try {
-      activeStep = "load";
-      updateStep("load", "running");
-      const filenRuntime = await loadFilenSDKRuntime();
-      sdk = new filenRuntime.FilenSDK({ metadataCache: true, connectToSocket: false });
-      payloadBuffer = filenRuntime.Buffer.from(FILEN_TEST_FILE_CONTENT, "utf8");
-      updateStep("load", "pass", "SDK loaded in React Native mode.");
-
-      activeStep = "login";
-      updateStep("login", "running");
-      if (!email || !password) throw new Error("Email and password are required.");
-      await sdk.login({ email, password, twoFactorCode: twoFactorCode || undefined });
-      updateStep("login", "pass");
-
-      activeStep = "folder";
-      updateStep("folder", "running");
-      folderUUID = await sdk.fs().mkdir({ path: folderPath });
-      folderReady = true;
-      updateStep("folder", "pass", "Folder created or reused.");
-
-      activeStep = "upload";
-      updateStep("upload", "running");
-      if (!folderUUID || !payloadBuffer) throw new Error("The backup folder or test content is unavailable.");
-      const oldEntries = await sdk.fs().readdir({ path: folderPath });
-      if (oldEntries.some(isFilenTestFileEntry)) await sdk.fs().unlink({ path: filePath, permanent: true });
-      try {
-        await sdk.fs().writeFile({ path: filePath, content: payloadBuffer });
-        updateStep("upload", "pass");
-      } catch (writeError) {
-        const writeMessage = safeFilenTestError(writeError, secrets);
-        if (!isNodeOnlyFilenError(writeMessage)) throw writeError;
-        try {
-          const partialEntries = await sdk.fs().readdir({ path: folderPath });
-          if (partialEntries.some(isFilenTestFileEntry)) await sdk.fs().unlink({ path: filePath, permanent: true });
-          const { Readable } = await import("stream");
-          await sdk.cloud().uploadLocalFileStream({
-            source: Readable.from([payloadBuffer]),
-            parent: folderUUID,
-            name: FILEN_TEST_FILE_NAME,
-          });
-          updateStep("upload", "pass", `fs().writeFile failed: ${writeMessage}; cloud stream fallback succeeded.`);
-        } catch (fallbackError) {
-          throw new Error(`fs().writeFile failed: ${writeMessage}; cloud stream fallback failed: ${safeFilenTestError(fallbackError, secrets)}`);
-        }
-      }
-
-      activeStep = "readback";
-      updateStep("readback", "running");
-      const returnedContent = await sdk.fs().readFile({ path: filePath });
-      const returnedText = returnedContent.toString("utf8");
-      if (returnedText !== FILEN_TEST_FILE_CONTENT) throw new Error(`Content mismatch: received ${returnedText}`);
-      updateStep("readback", "pass", "Downloaded content matches exactly.");
-    } catch (error) {
-      failedStep = activeStep;
-      updateStep(activeStep, "fail", safeFilenTestError(error, secrets));
-    } finally {
-      const failedLabel = failedStep ? createFilenTestSteps().find((step) => step.id === failedStep)?.label : undefined;
-      setFilenTestSteps((previous) => previous.map((step) => {
-        if (step.status !== "pending" || step.id === "delete" || step.id === "logout") return step;
-        return { ...step, status: "skipped", detail: failedLabel ? `Not run after ${failedLabel} failed.` : "Not reached." };
-      }));
-
-      if (sdk && folderReady) {
-        updateStep("delete", "running");
-        try {
-          const remainingEntries = await sdk.fs().readdir({ path: folderPath });
-          if (remainingEntries.some(isFilenTestFileEntry)) await sdk.fs().unlink({ path: filePath, permanent: true });
-          updateStep("delete", "pass", "Test file removed permanently, or no test file remained.");
-        } catch (error) {
-          updateStep("delete", "fail", safeFilenTestError(error, secrets));
-        }
-      } else {
-        updateStep("delete", "skipped", "No backup folder was available for cleanup.");
-      }
-
-      updateStep("logout", "running");
-      if (sdk) {
-        try {
-          sdk.logout();
-          updateStep("logout", "pass", "SDK session cleared from memory.");
-        } catch (error) {
-          updateStep("logout", "fail", safeFilenTestError(error, secrets));
-        }
-      } else {
-        updateStep("logout", "pass", "No SDK instance remained.");
-      }
-      sdk = null;
-      folderUUID = null;
-      payloadBuffer = null;
-      setFilenPassword("");
-      setFilenTwoFactorCode("");
-      setFilenTestRunning(false);
     }
   };
   const persistProgress = useCallback((item: PlayerVideo, seconds: number, _duration: number, force = false) => {
@@ -3809,17 +3692,29 @@ export default function HomeScreen() {
       </View></View>
     </Modal>
 
-    <Modal visible={showSettings} animationType="slide" onRequestClose={closeSettingsModal} statusBarTranslucent><SafeAreaView style={styles.modalScreen} edges={["top", "bottom"]}>
+    <Modal visible={showSettings} animationType="slide" onRequestClose={() => { if (filenSignInPageOpen) { closeFilenSignInPage(); return; } closeSettingsModal(); }} statusBarTranslucent><SafeAreaView style={[styles.modalScreen, filenSignInPageOpen && filenAccountStyles.signInModalScreen]} edges={["top", "bottom"]}>
       <View style={styles.modalHeader}><Text style={styles.modalTitle}>Settings</Text><Pressable onPress={closeSettingsModal}><Ionicons name="close" size={22} color={C.secondary} /></Pressable></View>
       <ScrollView contentContainerStyle={styles.settingsContent}>
-        <Pressable accessibilityRole="button" accessibilityLabel={filenAccountEmail ? `Filen account, signed in as ${filenAccountEmail}` : "Sign in to Filen"} style={filenAccountStyles.card} disabled={!filenAccountEmailLoaded || filenAccountBusy} onPress={() => { if (filenAccountPanelOpen) closeFilenAccountPanel(); else { setFilenAccountError(""); setFilenAccountPanelOpen(true); } }}>
+        <Pressable accessibilityRole="button" accessibilityLabel={filenAccountEmail ? `Filen account, signed in as ${filenAccountEmail}` : "Sign in to Filen"} style={filenAccountStyles.card} disabled={!filenAccountEmailLoaded || filenAccountBusy} onPress={() => {
+          if (filenAccountEmail) {
+            if (filenAccountPanelOpen) closeFilenAccountPanel();
+            else { setFilenAccountError(""); setFilenAccountPanelOpen(true); }
+            return;
+          }
+          setFilenAccountEmailInput("");
+          setFilenAccountPasswordInput("");
+          setFilenAccountTwoFactorInput("");
+          setFilenAccountError("");
+          setFilenAccountPasswordVisible(false);
+          setFilenSignInPageOpen(true);
+        }}>
           <View style={filenAccountStyles.avatar}>{FILEN_ACCOUNT_AVATAR_STOPS.map((color, index) => <View key={color} style={[filenAccountStyles.avatarBand, { left: index * 3, backgroundColor: color }]} />)}<Ionicons name="person" size={20} color="#F4FBFD" /></View>
           {filenAccountEmail ? <View style={filenAccountStyles.cardText}>
             <Text numberOfLines={1} ellipsizeMode="tail" style={filenAccountStyles.cardTitle}>{filenAccountEmail}</Text>
             {filenRestorePhase ? <View style={filenAccountStyles.restoreStatus}><ActivityIndicator size="small" color={C.blue} /><Text style={filenAccountStyles.cardSubtitle}>{filenRestorePhase === "looking" ? "Looking for backup…" : "Restoring backup…"}</Text></View> : <Text style={filenAccountStyles.cardSubtitle}>{filenBackupRunning ? "Backing up…" : filenBackupStatus.lastResult === "auth-failed" ? "Backup failed, sign in again" : filenBackupStatus.lastResult === "failed" ? "Backup failed, will retry" : filenBackupStatus.lastSuccessAt ? <>Last backup: <RelativeTimeText timestamp={Date.parse(filenBackupStatus.lastSuccessAt)} /></> : "Signed in"}</Text>}
           </View> : <Text style={filenAccountStyles.cardTitle}>{filenAccountEmailLoaded ? "Login" : "Checking account…"}</Text>}
         </Pressable>
-        {filenAccountPanelOpen ? <View style={filenAccountStyles.panel}>
+        {filenAccountPanelOpen && filenAccountEmail ? <View style={filenAccountStyles.panel}>
           {filenAccountEmail ? <>
             {filenAccountError ? <Text style={filenAccountStyles.error}>{filenAccountError}</Text> : null}
             <View style={filenAccountStyles.actions}>
@@ -3857,20 +3752,8 @@ export default function HomeScreen() {
         <View style={styles.settingsRow}><View style={{ flex: 1 }}><Text style={styles.settingsRowTitle}>Import settings</Text><Text style={styles.settingsRowDetail}>Restore preferences from a My Video Player JSON file</Text></View><Pressable accessibilityRole="button" style={styles.settingsTextActionHitArea} onPress={() => void importSettings()}><Text style={styles.settingsActionText}>Import</Text></Pressable></View>
         <View style={styles.settingsRow}><View style={{ flex: 1 }}><Text style={styles.settingsRowTitle}>Export settings</Text><Text style={styles.settingsRowDetail}>Share a backup of these preferences</Text></View><Pressable accessibilityRole="button" style={styles.settingsTextActionHitArea} onPress={() => void exportSettings()}><Text style={styles.settingsActionText}>Export</Text></Pressable></View>
 
-        <Pressable accessibilityRole="button" accessibilityState={{ expanded: settingsDiagnosticsExpanded }} style={styles.settingsSectionHeader} onPress={() => { if (settingsDiagnosticsExpanded) closeFilenTestPanel(); setSettingsDiagnosticsExpanded((expanded) => !expanded); }}><Text style={styles.settingsSectionHeading}>DIAGNOSTICS</Text><Ionicons name="chevron-forward" size={18} color={C.secondary} style={settingsDiagnosticsExpanded ? styles.settingsChevronExpanded : undefined} /></Pressable>
+        <Pressable accessibilityRole="button" accessibilityState={{ expanded: settingsDiagnosticsExpanded }} style={styles.settingsSectionHeader} onPress={() => setSettingsDiagnosticsExpanded((expanded) => !expanded)}><Text style={styles.settingsSectionHeading}>DIAGNOSTICS</Text><Ionicons name="chevron-forward" size={18} color={C.secondary} style={settingsDiagnosticsExpanded ? styles.settingsChevronExpanded : undefined} /></Pressable>
         {settingsDiagnosticsExpanded ? <View style={styles.settingsDiagnosticContent}>
-          <Pressable accessibilityRole="button" accessibilityState={{ expanded: filenTestPanelOpen }} style={styles.settingsRow} onPress={() => { if (filenTestPanelOpen) closeFilenTestPanel(); else { setFilenEmail(""); setFilenPassword(""); setFilenTwoFactorCode(""); setFilenTestSteps([]); setFilenTestPanelOpen(true); } }}><View style={{ flex: 1 }}><Text style={styles.settingsRowTitle}>Filen test (temporary)</Text><Text style={styles.settingsRowDetail}>Check sign-in, backup upload, read-back and cleanup.</Text></View><Ionicons name="chevron-forward" size={18} color={C.blue} /></Pressable>
-          {filenTestPanelOpen ? <View style={{ marginTop: 8, marginBottom: 12, padding: 12, borderRadius: 10, backgroundColor: "#171719", borderWidth: 1, borderColor: "#2A2A2E" }}>
-            <Text style={styles.settingsDiagnosticLine}>Credentials are used only for this run and are not saved.</Text>
-            <TextInput accessibilityLabel="Filen email" autoCapitalize="none" autoCorrect={false} keyboardType="email-address" editable={!filenTestRunning} placeholder="Email" placeholderTextColor={C.secondary} value={filenEmail} onChangeText={setFilenEmail} style={{ marginTop: 8, borderWidth: 1, borderColor: "#2A2A2E", borderRadius: 8, paddingHorizontal: 11, paddingVertical: 9, color: C.text, backgroundColor: "#101012" }} />
-            <TextInput accessibilityLabel="Filen password" secureTextEntry editable={!filenTestRunning} placeholder="Password" placeholderTextColor={C.secondary} value={filenPassword} onChangeText={setFilenPassword} style={{ marginTop: 8, borderWidth: 1, borderColor: "#2A2A2E", borderRadius: 8, paddingHorizontal: 11, paddingVertical: 9, color: C.text, backgroundColor: "#101012" }} />
-            <TextInput accessibilityLabel="Optional Filen two-factor code" autoCapitalize="none" autoCorrect={false} editable={!filenTestRunning} placeholder="2FA code (optional)" placeholderTextColor={C.secondary} value={filenTwoFactorCode} onChangeText={setFilenTwoFactorCode} style={{ marginTop: 8, borderWidth: 1, borderColor: "#2A2A2E", borderRadius: 8, paddingHorizontal: 11, paddingVertical: 9, color: C.text, backgroundColor: "#101012" }} />
-            <View style={{ flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 18, marginTop: 12 }}>
-              <Pressable accessibilityRole="button" onPress={closeFilenTestPanel} disabled={filenTestRunning}><Text style={[styles.settingsActionText, filenTestRunning ? { opacity: 0.5 } : undefined]}>Close</Text></Pressable>
-              <Pressable accessibilityRole="button" onPress={() => { void runFilenTest(); }} disabled={filenTestRunning}><Text style={[styles.settingsActionText, filenTestRunning ? { opacity: 0.5 } : undefined]}>{filenTestRunning ? "Running…" : "Run test"}</Text></Pressable>
-            </View>
-            {filenTestSteps.map((step) => <Text key={step.id} style={styles.settingsDiagnosticLine}>{step.label}: {step.status.toUpperCase()}{step.detail ? ` — ${step.detail}` : ""}</Text>)}
-          </View> : null}
           <Text style={styles.settingsDiagnosticLabel}>Player tap diagnostics</Text>
           <Text style={styles.settingsDiagnosticLine}>Zone: {lastPlayerTap.zone} · gesture: {lastPlayerTap.gesture} · controls: {lastPlayerTap.controlsBefore ? "visible" : "hidden"} → {lastPlayerTap.controlsAfter ? "visible" : "hidden"} · handler {lastPlayerTap.handlerRan ? "ran" : "did not run"} ({lastPlayerTap.handler})</Text>
           <Text style={styles.settingsDiagnosticLine}>PiP: {playerPipDiagnostic.lastEvent} at {playerPipDiagnostic.eventTime} · window {Math.round(playerPipDiagnostic.windowWidth)}×{Math.round(playerPipDiagnostic.windowHeight)} · screen {Math.round(playerPipDiagnostic.screenWidth)}×{Math.round(playerPipDiagnostic.screenHeight)} · isInPip: {playerInPictureInPicture ? "yes" : "no"}</Text>
@@ -3889,9 +3772,49 @@ export default function HomeScreen() {
             <Text style={styles.settingsDiagnosticLine}>First error: {lastFolderScanDebug[0].firstError ?? "none"}</Text>
             {lastFolderScanDebug.slice(1).map((item, index) => <View key={`${item.folder}-${index}`} style={styles.settingsDiagnosticGroup}><Text style={styles.settingsDiagnosticLine}>{item.folder}</Text><Text style={styles.settingsDiagnosticLine}>Entries {item.entriesSeen} · folders entered {item.foldersEntered} · matched {item.filesMatched}</Text><Text style={styles.settingsDiagnosticLine}>Dropped: {Object.entries(item.dropped).map(([reason, count]) => `${reason} (${count})`).join("; ") || "none"}</Text></View>)}
           </> : <Text style={styles.settingsDiagnosticLine}>No folder scan diagnostics yet. Run Add folder to record the latest scan.</Text>}
+          <Text style={styles.settingsDiagnosticLine}>Last sign-in timing (temporary): {formatFilenSignInTiming(filenSignInTiming)}</Text>
         </View> : null}
         <Text style={styles.settingsFooterNote}>Preferences and playback history stay on this device.</Text>
       </ScrollView><View style={styles.modalActions}><Pressable style={[styles.cancelButton, filenRestorePhase === "restoring" && styles.disabledButton]} disabled={filenRestorePhase === "restoring"} onPress={() => { setDraft(data.settings); closeSettingsModal(); }}><Text style={styles.cancelText}>Cancel</Text></Pressable><Pressable style={[styles.primaryButton, filenRestorePhase === "restoring" && styles.disabledButton]} disabled={filenRestorePhase === "restoring"} onPress={() => { const settings = normalizeSettings(draft); saveSettings(settings); closeSettingsModal(); setNotice("Saved successfully"); setTimeout(() => setNotice(""), 1800); if (filenAccountEmail) { setFilenBackupRunning(true); filenBackupRunningRef.current = true; queueFilenSettingsBackup(settings, Constants.expoConfig?.version ?? "", (running, status) => { setFilenBackupRunning(running); filenBackupRunningRef.current = running; if (status) setFilenBackupStatus(status); }); } }}><Text style={styles.primaryButtonText}>Done</Text></Pressable></View>
+      {filenSignInPageOpen ? <View style={filenAccountStyles.signInPage}>
+        <KeyboardAvoidingView style={filenAccountStyles.signInKeyboard} behavior={Platform.OS === "ios" ? "padding" : "height"}>
+          <View style={filenAccountStyles.signInHeader}>
+            <Pressable accessibilityRole="button" accessibilityLabel="Back" onPress={closeFilenSignInPage} disabled={filenAccountBusy} style={filenAccountStyles.signInBackButton}>
+              <Ionicons name="arrow-back" size={24} color="#FFFFFF" />
+            </Pressable>
+            <Text style={filenAccountStyles.signInHeaderTitle}>Sign in</Text>
+          </View>
+          <ScrollView keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag" contentContainerStyle={filenAccountStyles.signInContent}>
+            <View style={filenAccountStyles.signInFieldCard}>
+              <View style={filenAccountStyles.signInFieldContent}>
+                <Text style={filenAccountStyles.signInFieldLabel}>Email</Text>
+                <TextInput accessibilityLabel="Filen account email" autoCapitalize="none" autoCorrect={false} keyboardType="email-address" keyboardAppearance="dark" textContentType="emailAddress" returnKeyType="next" editable={!filenAccountBusy} value={filenAccountEmailInput} onChangeText={setFilenAccountEmailInput} style={filenAccountStyles.signInFieldInput} />
+              </View>
+            </View>
+            <View style={filenAccountStyles.signInFieldCard}>
+              <View style={filenAccountStyles.signInFieldContent}>
+                <Text style={filenAccountStyles.signInFieldLabel}>Password</Text>
+                <TextInput accessibilityLabel="Filen account password" autoCapitalize="none" autoCorrect={false} secureTextEntry={!filenAccountPasswordVisible} keyboardAppearance="dark" textContentType="password" returnKeyType="done" editable={!filenAccountBusy} value={filenAccountPasswordInput} onChangeText={setFilenAccountPasswordInput} style={filenAccountStyles.signInFieldInput} />
+              </View>
+              <Pressable accessibilityRole="button" accessibilityLabel={filenAccountPasswordVisible ? "Hide password" : "Show password"} accessibilityState={{ selected: filenAccountPasswordVisible }} onPress={() => setFilenAccountPasswordVisible((visible) => !visible)} disabled={filenAccountBusy} style={filenAccountStyles.signInPasswordToggle}>
+                <Ionicons name={filenAccountPasswordVisible ? "eye-off-outline" : "eye-outline"} size={24} color="#9AA0A6" />
+              </Pressable>
+            </View>
+            <View style={filenAccountStyles.signInFieldCard}>
+              <View style={filenAccountStyles.signInFieldContent}>
+                <Text style={filenAccountStyles.signInFieldLabel}>2FA code</Text>
+                <TextInput accessibilityLabel="Optional Filen two-factor code" autoCapitalize="none" autoCorrect={false} keyboardType="number-pad" keyboardAppearance="dark" maxLength={12} placeholder="Only if two-factor is on" placeholderTextColor="#9AA0A6" editable={!filenAccountBusy} value={filenAccountTwoFactorInput} onChangeText={setFilenAccountTwoFactorInput} style={filenAccountStyles.signInFieldInput} />
+              </View>
+            </View>
+            {filenAccountError ? <Text style={filenAccountStyles.signInError}>{filenAccountError}</Text> : null}
+            <Pressable accessibilityRole="button" style={[filenAccountStyles.signInSubmit, (!filenAccountEmailInput.trim() || !filenAccountPasswordInput || filenAccountBusy) && filenAccountStyles.signInSubmitDisabled]} onPress={() => { void runFilenAccountSignIn(); }} disabled={filenAccountBusy || !filenAccountEmailInput.trim() || !filenAccountPasswordInput}>
+              {filenAccountBusy ? <ActivityIndicator size="small" color="#FFFFFF" /> : null}
+              <Text style={filenAccountStyles.signInSubmitText}>{filenAccountBusy ? `Signing in… ${filenSignInElapsedSeconds} s` : "Sign in"}</Text>
+            </Pressable>
+            <Text style={filenAccountStyles.signInNote}>Your password is never stored. Signing in can take a few minutes on this phone, so please keep the app open.</Text>
+          </ScrollView>
+        </KeyboardAvoidingView>
+      </View> : null}
     </SafeAreaView></Modal>
     <Modal visible={showExtensionRegistry} animationType="slide" onRequestClose={closeExtensionRegistry}>
       <SafeAreaView style={styles.registryScreen} edges={["top", "left", "right", "bottom"]}>
@@ -3935,6 +3858,23 @@ const filenAccountStyles = StyleSheet.create({
   signOutButton: { minHeight: 40, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 7, paddingHorizontal: 8 },
   signInButton: { minHeight: 40, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 7, paddingHorizontal: 14, borderRadius: 8, backgroundColor: C.blue },
   signInText: { color: "#FFFFFF", fontSize: 13, fontWeight: "700" },
+  signInModalScreen: { backgroundColor: "#000000" },
+  signInPage: { ...StyleSheet.absoluteFill, zIndex: 90, elevation: 90, backgroundColor: "#000000" },
+  signInKeyboard: { flex: 1 },
+  signInHeader: { height: 56, flexDirection: "row", alignItems: "center", paddingHorizontal: 16 },
+  signInBackButton: { width: 48, height: 48, alignItems: "flex-start", justifyContent: "center" },
+  signInHeaderTitle: { color: "#FFFFFF", fontSize: 20, fontWeight: "700", marginLeft: 8 },
+  signInContent: { paddingHorizontal: 18, paddingTop: 24, paddingBottom: 32, gap: 12 },
+  signInFieldCard: { height: 56, flexDirection: "row", alignItems: "center", paddingLeft: 14, paddingRight: 4, borderRadius: 10, backgroundColor: "#1C1D20" },
+  signInFieldContent: { flex: 1, minWidth: 0, justifyContent: "center" },
+  signInFieldLabel: { color: "#9AA0A6", fontSize: 12, lineHeight: 14 },
+  signInFieldInput: { height: 24, marginTop: 1, padding: 0, color: "#FFFFFF", fontSize: 16, lineHeight: 20, includeFontPadding: false },
+  signInPasswordToggle: { width: 48, height: 48, alignItems: "center", justifyContent: "center" },
+  signInError: { color: "#E5484D", fontSize: 13, lineHeight: 18 },
+  signInSubmit: { height: 52, width: "100%", flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8, marginTop: 8, borderRadius: 10, backgroundColor: "#4A86E8" },
+  signInSubmitDisabled: { opacity: 0.5 },
+  signInSubmitText: { color: "#FFFFFF", fontSize: 16, fontWeight: "700" },
+  signInNote: { color: "#9AA0A6", fontSize: 13, lineHeight: 19, textAlign: "center", marginTop: 4 },
 });
 
 const styles = StyleSheet.create({

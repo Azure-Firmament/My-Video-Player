@@ -22,6 +22,55 @@ export type FilenSettingsBackup = {
   preferences: Record<string, unknown>;
 };
 
+export type FilenSignInTiming = {
+  sdkRuntimeMs: number | null;
+  sdkInstanceMs: number | null;
+  loginMs: number | null;
+  loginRequestCount: number;
+  loginNetworkMs: number;
+  loginLocalEstimateMs: number | null;
+  postLoginMs: number | null;
+  totalMs: number | null;
+  authVersion: 1 | 2 | 3 | null;
+};
+
+export type FilenSignInTimingSession = {
+  startedAtMs: number;
+  loginCompletedAtMs: number | null;
+  timing: FilenSignInTiming;
+};
+
+function readFilenSignInTimingClockMs(): number {
+  return Date.now();
+}
+
+export function createFilenSignInTimingSession(): FilenSignInTimingSession {
+  return {
+    startedAtMs: readFilenSignInTimingClockMs(),
+    loginCompletedAtMs: null,
+    timing: {
+      sdkRuntimeMs: null,
+      sdkInstanceMs: null,
+      loginMs: null,
+      loginRequestCount: 0,
+      loginNetworkMs: 0,
+      loginLocalEstimateMs: null,
+      postLoginMs: null,
+      totalMs: null,
+      authVersion: null,
+    },
+  };
+}
+
+export function finalizeFilenSignInTiming(session: FilenSignInTimingSession): FilenSignInTiming {
+  const finishedAtMs = readFilenSignInTimingClockMs();
+  if (session.loginCompletedAtMs !== null) {
+    session.timing.postLoginMs = finishedAtMs - session.loginCompletedAtMs;
+  }
+  session.timing.totalMs = finishedAtMs - session.startedAtMs;
+  return { ...session.timing };
+}
+
 const FILEN_SESSION_PREFIX = "filen_account_v1";
 const FILEN_SESSION_EMAIL_KEY = `${FILEN_SESSION_PREFIX}_email`;
 const FILEN_SESSION_CHUNK_COUNT_KEY = `${FILEN_SESSION_PREFIX}_chunk_count`;
@@ -193,12 +242,53 @@ export async function loadFilenSDKRuntime(): Promise<FilenSDKRuntime> {
   return { FilenSDK, Buffer: bufferModule.Buffer };
 }
 
-export async function signInToFilenAccount(email: string, password: string, twoFactorCode: string): Promise<void> {
+export async function signInToFilenAccount(
+  email: string,
+  password: string,
+  twoFactorCode: string,
+  timingSession: FilenSignInTimingSession = createFilenSignInTimingSession(),
+): Promise<void> {
   let sdk: FilenSDKInstance | null = null;
   try {
+    let phaseStartedAtMs = readFilenSignInTimingClockMs();
     const runtime = await loadFilenSDKRuntime();
+    timingSession.timing.sdkRuntimeMs = readFilenSignInTimingClockMs() - phaseStartedAtMs;
+
+    phaseStartedAtMs = readFilenSignInTimingClockMs();
     sdk = new runtime.FilenSDK({ metadataCache: true, connectToSocket: false });
-    await sdk.login({ email, password, twoFactorCode: twoFactorCode || undefined });
+    timingSession.timing.sdkInstanceMs = readFilenSignInTimingClockMs() - phaseStartedAtMs;
+
+    const originalFetch = globalThis.fetch;
+    let loginRequestCount = 0;
+    let loginNetworkMs = 0;
+    const measuredFetch: typeof fetch = async (...args) => {
+      loginRequestCount += 1;
+      const requestStartedAtMs = readFilenSignInTimingClockMs();
+      try {
+        const response = await Reflect.apply(originalFetch, globalThis, args) as Response;
+        return response;
+      } finally {
+        loginNetworkMs += readFilenSignInTimingClockMs() - requestStartedAtMs;
+      }
+    };
+    const loginStartedAtMs = readFilenSignInTimingClockMs();
+    try {
+      if (typeof originalFetch === "function") globalThis.fetch = measuredFetch;
+      await sdk.login({ email, password, twoFactorCode: twoFactorCode || undefined });
+    } finally {
+      if (typeof originalFetch === "function") globalThis.fetch = originalFetch;
+      const loginMs = readFilenSignInTimingClockMs() - loginStartedAtMs;
+      timingSession.timing.loginMs = loginMs;
+      timingSession.timing.loginRequestCount = loginRequestCount;
+      timingSession.timing.loginNetworkMs = loginNetworkMs;
+      timingSession.timing.loginLocalEstimateMs = loginMs - loginNetworkMs;
+    }
+
+    timingSession.loginCompletedAtMs = readFilenSignInTimingClockMs();
+    const authVersion = sdk.config.authVersion;
+    if (authVersion === 1 || authVersion === 2 || authVersion === 3) {
+      timingSession.timing.authVersion = authVersion;
+    }
     const sessionConfig = { ...sdk.config };
     delete sessionConfig.email;
     delete sessionConfig.password;
@@ -214,7 +304,6 @@ export async function signInToFilenAccount(email: string, password: string, twoF
     throw error;
   }
 }
-
 export async function signOutFromFilenAccount(): Promise<void> {
   let sdkReset = true;
   const sdk = activeFilenAccountSdk;
