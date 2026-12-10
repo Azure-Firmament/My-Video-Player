@@ -82,11 +82,14 @@ import {
   cancelFilenSettingsBackupQueue,
   clearFilenBackupStatus,
   DEFAULT_FILEN_BACKUP_STATUS,
+  completeFilenSignInTimingSession,
   createFilenSignInTimingSession,
+  failFilenSignInTimingSession,
   findFilenSettingsBackup,
   filenSignInErrorMessage,
-  finalizeFilenSignInTiming,
+  getLastFilenSignInTiming,
   getStoredFilenAccountEmail,
+  subscribeToFilenSignInTiming,
   queueFilenSettingsBackup,
   recordFilenBackupRestoreStatus,
   readFilenBackupStatus,
@@ -114,14 +117,20 @@ function formatFilenSignInTimingValue(milliseconds: number | null): string {
 
 function formatFilenSignInTiming(timing: FilenSignInTiming | null): string {
   if (!timing) return "No sign-in yet";
+  const elapsed = formatFilenSignInTimingValue(timing.totalMs);
+  const status = timing.status === "failed"
+    ? `Failed after ${elapsed}`
+    : timing.status === "success" ? `Completed after ${elapsed}` : `In progress${timing.activePhase ? ` · ${timing.activePhase}` : ""}`;
+  const phases = timing.phasesReached.length ? timing.phasesReached.join(" → ") : "none";
   const parts = [
+    status,
+    `phases reached: ${phases}`,
     `SDK/polyfills ${formatFilenSignInTimingValue(timing.sdkRuntimeMs)}`,
     `instance ${formatFilenSignInTimingValue(timing.sdkInstanceMs)}`,
     `login ${formatFilenSignInTimingValue(timing.loginMs)}`,
     `network ${timing.loginRequestCount} req/${formatFilenSignInTimingValue(timing.loginNetworkMs)}`,
     `login−network ${formatFilenSignInTimingValue(timing.loginLocalEstimateMs)}`,
     `post-login ${formatFilenSignInTimingValue(timing.postLoginMs)}`,
-    `total ${formatFilenSignInTimingValue(timing.totalMs)}`,
   ];
   if (timing.authVersion !== null) parts.push(`Auth version: ${timing.authVersion}`);
   return parts.join(" · ");
@@ -1875,6 +1884,7 @@ export default function HomeScreen() {
   const [sortGridWidth, setSortGridWidth] = useState(0);
   const [showSettings, setShowSettings] = useState(false);
   const [settingsDiagnosticsExpanded, setSettingsDiagnosticsExpanded] = useState(false);
+  const filenSignInTiming = useSyncExternalStore(subscribeToFilenSignInTiming, getLastFilenSignInTiming, getLastFilenSignInTiming);
   const [filenAccountPanelOpen, setFilenAccountPanelOpen] = useState(false);
   const [filenAccountEmail, setFilenAccountEmail] = useState<string | null>(null);
   const [filenAccountEmailLoaded, setFilenAccountEmailLoaded] = useState(false);
@@ -1885,7 +1895,6 @@ export default function HomeScreen() {
   const [filenAccountPasswordVisible, setFilenAccountPasswordVisible] = useState(false);
   const [filenAccountBusy, setFilenAccountBusy] = useState(false);
   const [filenAccountError, setFilenAccountError] = useState("");
-  const [filenSignInTiming, setFilenSignInTiming] = useState<FilenSignInTiming | null>(null);
   const [filenSignInElapsedSeconds, setFilenSignInElapsedSeconds] = useState(0);
   const [filenBackupStatus, setFilenBackupStatus] = useState<FilenBackupStatus>({ ...DEFAULT_FILEN_BACKUP_STATUS });
   const [filenBackupRunning, setFilenBackupRunning] = useState(false);
@@ -2240,10 +2249,10 @@ export default function HomeScreen() {
       setFilenAccountBusy(false);
       if (signedIn) {
         void findAndPromptFilenRestore(true).finally(() => {
-          setFilenSignInTiming(finalizeFilenSignInTiming(timingSession));
+          completeFilenSignInTimingSession(timingSession);
         });
       } else {
-        setFilenSignInTiming(finalizeFilenSignInTiming(timingSession));
+        failFilenSignInTimingSession(timingSession);
       }
     }
   };
@@ -3754,6 +3763,7 @@ export default function HomeScreen() {
 
         <Pressable accessibilityRole="button" accessibilityState={{ expanded: settingsDiagnosticsExpanded }} style={styles.settingsSectionHeader} onPress={() => setSettingsDiagnosticsExpanded((expanded) => !expanded)}><Text style={styles.settingsSectionHeading}>DIAGNOSTICS</Text><Ionicons name="chevron-forward" size={18} color={C.secondary} style={settingsDiagnosticsExpanded ? styles.settingsChevronExpanded : undefined} /></Pressable>
         {settingsDiagnosticsExpanded ? <View style={styles.settingsDiagnosticContent}>
+          <Text style={styles.settingsDiagnosticLine}>Last sign-in timing (temporary): {formatFilenSignInTiming(filenSignInTiming)}</Text>
           <Text style={styles.settingsDiagnosticLabel}>Player tap diagnostics</Text>
           <Text style={styles.settingsDiagnosticLine}>Zone: {lastPlayerTap.zone} · gesture: {lastPlayerTap.gesture} · controls: {lastPlayerTap.controlsBefore ? "visible" : "hidden"} → {lastPlayerTap.controlsAfter ? "visible" : "hidden"} · handler {lastPlayerTap.handlerRan ? "ran" : "did not run"} ({lastPlayerTap.handler})</Text>
           <Text style={styles.settingsDiagnosticLine}>PiP: {playerPipDiagnostic.lastEvent} at {playerPipDiagnostic.eventTime} · window {Math.round(playerPipDiagnostic.windowWidth)}×{Math.round(playerPipDiagnostic.windowHeight)} · screen {Math.round(playerPipDiagnostic.screenWidth)}×{Math.round(playerPipDiagnostic.screenHeight)} · isInPip: {playerInPictureInPicture ? "yes" : "no"}</Text>
@@ -3772,11 +3782,10 @@ export default function HomeScreen() {
             <Text style={styles.settingsDiagnosticLine}>First error: {lastFolderScanDebug[0].firstError ?? "none"}</Text>
             {lastFolderScanDebug.slice(1).map((item, index) => <View key={`${item.folder}-${index}`} style={styles.settingsDiagnosticGroup}><Text style={styles.settingsDiagnosticLine}>{item.folder}</Text><Text style={styles.settingsDiagnosticLine}>Entries {item.entriesSeen} · folders entered {item.foldersEntered} · matched {item.filesMatched}</Text><Text style={styles.settingsDiagnosticLine}>Dropped: {Object.entries(item.dropped).map(([reason, count]) => `${reason} (${count})`).join("; ") || "none"}</Text></View>)}
           </> : <Text style={styles.settingsDiagnosticLine}>No folder scan diagnostics yet. Run Add folder to record the latest scan.</Text>}
-          <Text style={styles.settingsDiagnosticLine}>Last sign-in timing (temporary): {formatFilenSignInTiming(filenSignInTiming)}</Text>
         </View> : null}
         <Text style={styles.settingsFooterNote}>Preferences and playback history stay on this device.</Text>
       </ScrollView><View style={styles.modalActions}><Pressable style={[styles.cancelButton, filenRestorePhase === "restoring" && styles.disabledButton]} disabled={filenRestorePhase === "restoring"} onPress={() => { setDraft(data.settings); closeSettingsModal(); }}><Text style={styles.cancelText}>Cancel</Text></Pressable><Pressable style={[styles.primaryButton, filenRestorePhase === "restoring" && styles.disabledButton]} disabled={filenRestorePhase === "restoring"} onPress={() => { const settings = normalizeSettings(draft); saveSettings(settings); closeSettingsModal(); setNotice("Saved successfully"); setTimeout(() => setNotice(""), 1800); if (filenAccountEmail) { setFilenBackupRunning(true); filenBackupRunningRef.current = true; queueFilenSettingsBackup(settings, Constants.expoConfig?.version ?? "", (running, status) => { setFilenBackupRunning(running); filenBackupRunningRef.current = running; if (status) setFilenBackupStatus(status); }); } }}><Text style={styles.primaryButtonText}>Done</Text></Pressable></View>
-      {filenSignInPageOpen ? <View style={filenAccountStyles.signInPage}>
+      {filenSignInPageOpen ? <View style={[filenAccountStyles.signInPage, { paddingTop: safeInsets.top }]}>
         <KeyboardAvoidingView style={filenAccountStyles.signInKeyboard} behavior={Platform.OS === "ios" ? "padding" : "height"}>
           <View style={filenAccountStyles.signInHeader}>
             <Pressable accessibilityRole="button" accessibilityLabel="Back" onPress={closeFilenSignInPage} disabled={filenAccountBusy} style={filenAccountStyles.signInBackButton}>
@@ -3784,7 +3793,7 @@ export default function HomeScreen() {
             </Pressable>
             <Text style={filenAccountStyles.signInHeaderTitle}>Sign in</Text>
           </View>
-          <ScrollView keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag" contentContainerStyle={filenAccountStyles.signInContent}>
+          <ScrollView keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag" contentContainerStyle={[filenAccountStyles.signInContent, { paddingBottom: safeInsets.bottom + 16 }]}>
             <View style={filenAccountStyles.signInFieldCard}>
               <View style={filenAccountStyles.signInFieldContent}>
                 <Text style={filenAccountStyles.signInFieldLabel}>Email</Text>
