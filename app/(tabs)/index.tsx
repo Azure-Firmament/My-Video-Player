@@ -87,8 +87,10 @@ import {
   failFilenSignInTimingSession,
   findFilenSettingsBackup,
   filenSignInErrorMessage,
+  getFilenKeyDerivationMode,
   getLastFilenSignInTiming,
   getStoredFilenAccountEmail,
+  subscribeToFilenKeyDerivationMode,
   subscribeToFilenSignInTiming,
   queueFilenSettingsBackup,
   recordFilenBackupRestoreStatus,
@@ -1885,6 +1887,7 @@ export default function HomeScreen() {
   const [showSettings, setShowSettings] = useState(false);
   const [settingsDiagnosticsExpanded, setSettingsDiagnosticsExpanded] = useState(false);
   const filenSignInTiming = useSyncExternalStore(subscribeToFilenSignInTiming, getLastFilenSignInTiming, getLastFilenSignInTiming);
+  const filenKeyDerivationMode = useSyncExternalStore(subscribeToFilenKeyDerivationMode, getFilenKeyDerivationMode, getFilenKeyDerivationMode);
   const [filenAccountPanelOpen, setFilenAccountPanelOpen] = useState(false);
   const [filenAccountEmail, setFilenAccountEmail] = useState<string | null>(null);
   const [filenAccountEmailLoaded, setFilenAccountEmailLoaded] = useState(false);
@@ -3764,6 +3767,7 @@ export default function HomeScreen() {
         <Pressable accessibilityRole="button" accessibilityState={{ expanded: settingsDiagnosticsExpanded }} style={styles.settingsSectionHeader} onPress={() => setSettingsDiagnosticsExpanded((expanded) => !expanded)}><Text style={styles.settingsSectionHeading}>DIAGNOSTICS</Text><Ionicons name="chevron-forward" size={18} color={C.secondary} style={settingsDiagnosticsExpanded ? styles.settingsChevronExpanded : undefined} /></Pressable>
         {settingsDiagnosticsExpanded ? <View style={styles.settingsDiagnosticContent}>
           <Text style={styles.settingsDiagnosticLine}>Last sign-in timing (temporary): {formatFilenSignInTiming(filenSignInTiming)}</Text>
+          <Text style={styles.settingsDiagnosticLine}>Key derivation: {filenKeyDerivationMode === "native" ? "native" : filenKeyDerivationMode === "javascript-fallback" ? "JavaScript (fallback)" : "not run"}</Text>
           <Text style={styles.settingsDiagnosticLabel}>Player tap diagnostics</Text>
           <Text style={styles.settingsDiagnosticLine}>Zone: {lastPlayerTap.zone} · gesture: {lastPlayerTap.gesture} · controls: {lastPlayerTap.controlsBefore ? "visible" : "hidden"} → {lastPlayerTap.controlsAfter ? "visible" : "hidden"} · handler {lastPlayerTap.handlerRan ? "ran" : "did not run"} ({lastPlayerTap.handler})</Text>
           <Text style={styles.settingsDiagnosticLine}>PiP: {playerPipDiagnostic.lastEvent} at {playerPipDiagnostic.eventTime} · window {Math.round(playerPipDiagnostic.windowWidth)}×{Math.round(playerPipDiagnostic.windowHeight)} · screen {Math.round(playerPipDiagnostic.screenWidth)}×{Math.round(playerPipDiagnostic.screenHeight)} · isInPip: {playerInPictureInPicture ? "yes" : "no"}</Text>

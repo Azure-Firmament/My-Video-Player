@@ -1,0 +1,6 @@
+{
+  "platforms": ["android"],
+  "android": {
+    "modules": ["expo.modules.nativepbkdf2.NativePbkdf2Module"]
+  }
+}

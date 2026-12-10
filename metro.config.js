@@ -1,5 +1,6 @@
 const { getDefaultConfig } = require("expo/metro-config");
 const { withNativeWind } = require("nativewind/metro");
+const path = require("path");
 
 const config = getDefaultConfig(__dirname);
 
@@ -23,6 +24,10 @@ config.resolver.extraNodeModules = {
 
 config.resolver.resolveRequest = (context, moduleName, platform) => {
   const resolvedModuleName = moduleName.startsWith("node:") ? moduleName.slice(5) : moduleName;
+  const originModulePath = context.originModulePath?.replace(/\\/g, "/") ?? "";
+  if (originModulePath.includes("/node_modules/@filen/sdk/") && resolvedModuleName === "@noble/hashes/pbkdf2") {
+    return context.resolveRequest(context, path.join(__dirname, "lib/pbkdf2-shim.ts"), platform);
+  }
   return context.resolveRequest(context, resolvedModuleName, platform);
 };
 

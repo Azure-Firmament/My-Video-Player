@@ -25,6 +25,8 @@ export type FilenSettingsBackup = {
 export type FilenSignInTimingPhase = "SDK/polyfills" | "SDK instance" | "login" | "post-login";
 export type FilenSignInTimingStatus = "in-progress" | "success" | "failed";
 
+export type FilenKeyDerivationMode = "not-run" | "native" | "javascript-fallback";
+
 export type FilenSignInTiming = {
   status: FilenSignInTimingStatus;
   phasesReached: FilenSignInTimingPhase[];
@@ -52,6 +54,9 @@ function readFilenSignInTimingClockMs(): number {
 
 let lastFilenSignInTiming: FilenSignInTiming | null = null;
 const filenSignInTimingListeners = new Set<() => void>();
+let filenKeyDerivationMode: FilenKeyDerivationMode = "not-run";
+const filenKeyDerivationListeners = new Set<() => void>();
+let unsubscribeFromPbkdf2Shim: (() => void) | null = null;
 
 export function getLastFilenSignInTiming(): FilenSignInTiming | null {
   return lastFilenSignInTiming;
@@ -60,6 +65,32 @@ export function getLastFilenSignInTiming(): FilenSignInTiming | null {
 export function subscribeToFilenSignInTiming(listener: () => void): () => void {
   filenSignInTimingListeners.add(listener);
   return () => filenSignInTimingListeners.delete(listener);
+}
+
+export function getFilenKeyDerivationMode(): FilenKeyDerivationMode {
+  return filenKeyDerivationMode;
+}
+
+export function subscribeToFilenKeyDerivationMode(listener: () => void): () => void {
+  filenKeyDerivationListeners.add(listener);
+  return () => filenKeyDerivationListeners.delete(listener);
+}
+
+function updateFilenKeyDerivationMode(mode: FilenKeyDerivationMode): void {
+  if (filenKeyDerivationMode === mode) return;
+  filenKeyDerivationMode = mode;
+  filenKeyDerivationListeners.forEach((listener) => listener());
+}
+
+async function subscribeToPbkdf2ShimMode(): Promise<void> {
+  try {
+    const shim = await import("./pbkdf2-shim");
+    const update = () => updateFilenKeyDerivationMode(shim.getPbkdf2ExecutionMode());
+    if (!unsubscribeFromPbkdf2Shim) unsubscribeFromPbkdf2Shim = shim.subscribeToPbkdf2ExecutionMode(update);
+    update();
+  } catch {
+    updateFilenKeyDerivationMode("javascript-fallback");
+  }
 }
 
 function publishFilenSignInTiming(session: FilenSignInTimingSession): void {
@@ -290,6 +321,7 @@ export async function loadFilenSDKRuntime(): Promise<FilenSDKRuntime> {
     });
   }
 
+  await subscribeToPbkdf2ShimMode();
   const { FilenSDK } = await import("@filen/sdk");
   return { FilenSDK, Buffer: bufferModule.Buffer };
 }
