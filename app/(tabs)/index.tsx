@@ -79,6 +79,13 @@ import {
 import { loadCachedLibrary, saveCachedLibrary, type GrantedFolder } from "@/lib/media-cache";
 import { scanAllFilesStorage } from "@/lib/all-files-scan";
 import {
+  clearPendingExternalVideo,
+  getPendingExternalVideo,
+  isExternalVideo,
+  subscribeToPendingExternalVideo,
+  type PendingExternalVideo,
+} from "@/lib/external-video";
+import {
   cancelFilenSettingsBackupQueue,
   clearFilenBackupStatus,
   DEFAULT_FILEN_BACKUP_STATUS,
@@ -908,6 +915,7 @@ function VideoCard({ video, layout, settings, lexendLoaded, lastPlayed, titleCol
     let active = true;
     const requestId = ++thumbnailRequest.current;
     thumbnailRetryAttempted.current = false;
+    if (isExternalVideo(video)) return () => { active = false; };
     if (directPath) {
       void getVideoMetadata(directPath, video.fileSize ?? 0, video.modificationTime ?? 0).then((metadata) => {
         if (!active) return;
@@ -918,8 +926,9 @@ function VideoCard({ video, layout, settings, lexendLoaded, lastPlayed, titleCol
       void VideoThumbnails.getThumbnailAsync(video.uri, { time: 700 }).then((result) => { if (active) setThumb(result.uri); }).catch(() => {});
     }
     return () => { active = false; if (thumbnailRequest.current === requestId) thumbnailRequest.current += 1; };
-  }, [directPath, onMetadata, video.fileSize, video.id, video.modificationTime, video.uri]);
+  }, [directPath, onMetadata, video, video.fileSize, video.id, video.modificationTime, video.uri]);
   const handleThumbnailError = () => {
+    if (isExternalVideo(video)) return;
     setThumb(null);
     if (thumbnailRetryAttempted.current) return;
     thumbnailRetryAttempted.current = true;
@@ -1012,6 +1021,7 @@ function PlayerModal({
   playerShuffle: boolean;
   setPlayerShuffle: React.Dispatch<React.SetStateAction<boolean>>;
 }) {
+  const externalVideo = isExternalVideo(video);
   const sourceUri = video.uri.startsWith("/") ? `file://${video.uri.split("/").map((part) => encodeURIComponent(part)).join("/")}` : video.uri;
   const player = useVideoPlayer({ uri: sourceUri, contentType: "progressive" }, (instance) => {
     instance.timeUpdateEventInterval = 1;
@@ -1024,7 +1034,7 @@ function PlayerModal({
   const [duration, setDuration] = useState(video.duration || 0);
   const lastProgressBoundaryRef = useRef<number | null>(null);
   const windowDimensions = useWindowDimensions();
-  const [orientationReady, setOrientationReady] = useState(() => video.width > 0 && video.height > 0 && pendingVideoOrientationCount === 0 && (video.width > video.height) === (windowDimensions.width > windowDimensions.height));
+  const [orientationReady, setOrientationReady] = useState(() => externalVideo || video.width > 0 && video.height > 0 && pendingVideoOrientationCount === 0 && (video.width > video.height) === (windowDimensions.width > windowDimensions.height));
   const [playing, setPlaying] = useState(true);
   const [pipPlaybackActive, setPipPlaybackActive] = useState(false);
   const pipVisualMode = Platform.OS === "android" && isInPictureInPicture;
@@ -1241,12 +1251,12 @@ function PlayerModal({
     const playingSubscription = player.addListener("playingChange", (event) => {
       setPlaying(event.isPlaying);
       setPipPlaybackActive(event.isPlaying);
-      if (event.isPlaying) onPlaybackStarted(video);
+      if (event.isPlaying && !externalVideo) onPlaybackStarted(video);
       else quickSpeedController.stop();
     });
     const initialPlaybackSync = setTimeout(() => setPipPlaybackActive(player.playing), 0);
     return () => { clearTimeout(initialPlaybackSync); statusSubscription.remove(); playingSubscription.remove(); };
-  }, [onPlaybackStarted, player, quickSpeedController, video]);
+  }, [externalVideo, onPlaybackStarted, player, quickSpeedController, video]);
   useEffect(() => {
     void Brightness.getBrightnessAsync().then((value) => { originalBrightness.current = value; }).catch(() => {});
     return () => { void Brightness.setBrightnessAsync(originalBrightness.current).catch(() => {}); if (unlockTimer.current) clearTimeout(unlockTimer.current); };
@@ -1291,7 +1301,7 @@ function PlayerModal({
       applyDimensions(orientationVideo.width, orientationVideo.height);
     } else {
       const path = realVideoPath(orientationVideo);
-      if (path?.startsWith("/")) {
+      if (!externalVideo && path?.startsWith("/")) {
         nativeReadPending = true;
         void getVideoMetadata(path, orientationVideo.fileSize ?? 0, orientationVideo.modificationTime ?? 0).then((metadata) => {
           nativeReadPending = false;
@@ -1312,7 +1322,7 @@ function PlayerModal({
       if (manualOrientationVideoIdRef.current === orientationVideo.id) manualOrientationVideoIdRef.current = null;
       sourceSubscription.remove();
     };
-  }, [player, usesLegacyAndroidPiP, video]);
+  }, [externalVideo, player, usesLegacyAndroidPiP, video]);
   useEffect(() => {
     if (Platform.OS === "android") {
       void NavigationBar.setVisibilityAsync("hidden").catch(() => {});
@@ -1344,6 +1354,7 @@ function PlayerModal({
   }, [abOpen, onClose, speedOpen, zoomOpen]);
   const videoIndex = ordered.findIndex((item) => item.id === video.id);
   const moveTo = useCallback((direction: -1 | 1) => {
+    if (externalVideo) return;
     let index = videoIndex + direction;
     if (shuffle && direction === 1 && ordered.length > 1) {
       index = Math.floor(Math.random() * ordered.length);
@@ -1351,9 +1362,9 @@ function PlayerModal({
     }
     if (loop === 1) index = (index + ordered.length) % ordered.length;
     if (index >= 0 && index < ordered.length) onSelect(ordered[index]);
-  }, [loop, onSelect, ordered, shuffle, videoIndex]);
-  const hasPrevious = loop === 1 || shuffle || videoIndex > 0;
-  const hasNext = loop === 1 || shuffle || videoIndex < ordered.length - 1;
+  }, [externalVideo, loop, onSelect, ordered, shuffle, videoIndex]);
+  const hasPrevious = !externalVideo && (loop === 1 || shuffle || videoIndex > 0);
+  const hasNext = !externalVideo && (loop === 1 || shuffle || videoIndex < ordered.length - 1);
 
   const clearActionTipForControlsHide = useCallback(() => {
     if (longPressTimer.current) clearTimeout(longPressTimer.current);
@@ -1472,9 +1483,9 @@ function PlayerModal({
       } else if (loop === 2) {
         setPlayerTime(player, 0);
         player.play();
-      } else if (shuffle && ordered.length > 1) { let next = Math.floor(Math.random() * ordered.length); if (next === videoIndex) next = (next + 1) % ordered.length; onSelect(ordered[next]); }
-      else if (videoIndex >= 0 && videoIndex < ordered.length - 1) onSelect(ordered[videoIndex + 1]);
-      else if (loop === 1) onSelect(ordered[0]);
+      } else if (!externalVideo && shuffle && ordered.length > 1) { let next = Math.floor(Math.random() * ordered.length); if (next === videoIndex) next = (next + 1) % ordered.length; onSelect(ordered[next]); }
+      else if (!externalVideo && videoIndex >= 0 && videoIndex < ordered.length - 1) onSelect(ordered[videoIndex + 1]);
+      else if (!externalVideo && loop === 1) onSelect(ordered[0]);
     });
     const timer = setInterval(() => {
       const t = player.currentTime || 0;
@@ -1486,7 +1497,7 @@ function PlayerModal({
       const progressBoundary = Math.floor(t / 5);
       if (isPlaying && !seeking && Math.floor(t) % 5 === 0 && lastProgressBoundaryRef.current !== progressBoundary) {
         lastProgressBoundaryRef.current = progressBoundary;
-        onProgress(video, t, d);
+        if (!externalVideo) onProgress(video, t, d);
       }
       if (pointA !== null && pointB !== null) {
         if (t >= pointB) setPlayerTime(player, pointA);
@@ -1497,9 +1508,9 @@ function PlayerModal({
     return () => {
       clearInterval(timer);
       endSubscription.remove();
-      onProgress(video, player.currentTime || 0, player.duration || video.duration || 0, true);
+      if (!externalVideo) onProgress(video, player.currentTime || 0, player.duration || video.duration || 0, true);
     };
-  }, [player, video, onProgress, pointA, pointB, loop, shuffle, videoIndex, ordered, onSelect, seeking]);
+  }, [externalVideo, player, video, onProgress, pointA, pointB, loop, shuffle, videoIndex, ordered, onSelect, seeking]);
 
   const togglePlayback = useCallback(() => {
     if (player.playing) { quickSpeedController.stop(); player.pause(); } else player.play();
@@ -1796,7 +1807,7 @@ function PlayerModal({
         </> : <View style={styles.quickSpeedCaptionRow}><View style={styles.quickSpeedIcon}><View style={styles.quickSpeedIconLeft} /><View style={styles.quickSpeedIconRight} /></View><Text style={styles.quickSpeedCaption}>{quickSpeedText(QUICK_SPEED_STEPS[quickSpeedIndex])} Speed Playing</Text></View>}</View></View> : null}
         {zoomLabel.visible ? <View pointerEvents="none" style={{ position: "absolute", top: Math.max(72, safeInsets.top + 56), alignSelf: "center", paddingHorizontal: 14, paddingVertical: 7, borderRadius: 18, backgroundColor: "rgba(20,20,20,0.82)", zIndex: 11 }}><Text style={{ color: "#fff", fontSize: 13, fontWeight: "600" }}>{zoomLabel.percent}%</Text></View> : null}
         {screenshotFeedback ? <View pointerEvents="none" style={{ position: "absolute", bottom: Math.max(88, safeInsets.bottom + 84), alignSelf: "center", paddingHorizontal: 14, paddingVertical: 7, borderRadius: 18, backgroundColor: "rgba(20,20,20,0.82)", zIndex: 12 }}><Text style={{ color: "#fff", fontSize: 13, fontWeight: "600" }}>{screenshotFeedback === "saved" ? "Screenshot saved" : "Couldn't save screenshot"}</Text></View> : null}
-        {playerError ? <View style={styles.playerError}><Text style={styles.playerErrorTitle}>Unable to play this video</Text><Text style={styles.playerErrorCopy}>Source tried: {sourceUri}</Text><Text style={styles.playerErrorCopy}>Player error: {playerError}</Text></View> : null}
+        {playerError ? <View style={styles.playerError}><Text style={styles.playerErrorTitle}>{externalVideo ? `Unable to play ${displayName(video.filename)}` : "Unable to play this video"}</Text>{externalVideo ? <Text style={styles.playerErrorCopy}>The video could not be opened.</Text> : <><Text style={styles.playerErrorCopy}>Source tried: {sourceUri}</Text><Text style={styles.playerErrorCopy}>Player error: {playerError}</Text></>}</View> : null}
         {(hint || gestureHint) ? <View pointerEvents="none" style={styles.playerHint}><Text style={styles.playerHintText}>{gestureHint || hint}</Text></View> : null}
         {locked && unlockVisible ? <Pressable onTouchEnd={(event) => event.stopPropagation()} onPress={() => { setLocked(false); setUnlockVisible(false); setControlsVisible(true); }} style={[styles.unlockButton, { top: 8, left: playerLeftInset }]}><Ionicons name="lock-closed" size={28} color="#fff" /></Pressable> : null}
         <Animated.View pointerEvents={controls && !locked ? "box-none" : "none"} style={[styles.playerControls, { opacity: controlsAnim }]}>
@@ -1922,6 +1933,7 @@ export default function HomeScreen() {
   const [playerLoop, setPlayerLoop] = useState(0);
   const [playerShuffle, setPlayerShuffle] = useState(false);
   const [selectedVideo, setSelectedVideo] = useState<PlayerVideo | null>(null);
+  const pendingExternalVideo = useSyncExternalStore(subscribeToPendingExternalVideo, getPendingExternalVideo, getPendingExternalVideo);
   const [playerInPictureInPicture, setPlayerInPictureInPicture] = useState(false);
   const [playerPipDiagnostic, setPlayerPipDiagnostic] = useState({
     lastEvent: "No PiP event recorded",
@@ -1981,6 +1993,32 @@ export default function HomeScreen() {
   }, []);
   const [playerComponentKey, setPlayerComponentKey] = useState<string | null>(null);
   const [playerPlaylist, setPlayerPlaylist] = useState<PlayerVideo[]>([]);
+  const takePendingExternalVideo = useCallback((pending: PendingExternalVideo) => {
+    const externalVideo: PlayerVideo = {
+      id: `external:${pending.token}`,
+      filename: pending.filename,
+      uri: pending.uri,
+      mediaType: "video",
+      width: 0,
+      height: 0,
+      duration: 0,
+      creationTime: 0,
+      modificationTime: 0,
+      albumId: "external",
+      folderPath: "",
+      fileSize: 0,
+    };
+    clearPendingExternalVideo(pending.token);
+    setPlayerPlaylist([externalVideo]);
+    setPlayerComponentKey(externalVideo.id);
+    resetPlayerPipSignals();
+    setSelectedVideo(externalVideo);
+  }, [resetPlayerPipSignals]);
+  useEffect(() => {
+    if (!pendingExternalVideo) return;
+    const timer = setTimeout(() => takePendingExternalVideo(pendingExternalVideo), 0);
+    return () => clearTimeout(timer);
+  }, [pendingExternalVideo, takePendingExternalVideo]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [renameRequest, setRenameRequest] = useState<{ sourcePath: string; originalName: string; extension: string } | null>(null);
   const [renameValue, setRenameValue] = useState("");
@@ -2280,6 +2318,7 @@ export default function HomeScreen() {
     }
   };
   const persistProgress = useCallback((item: PlayerVideo, seconds: number, _duration: number, force = false) => {
+    if (isExternalVideo(item)) return;
     if (!force && Math.floor(seconds) % 5 !== 0) return;
     setData((previous) => {
       const next = { ...previous, progress: { ...previous.progress, [item.id]: seconds } };
@@ -2288,6 +2327,7 @@ export default function HomeScreen() {
     });
   }, []);
   const receiveVideoMetadata = useCallback((videoId: string, metadata: VideoMetadata) => {
+    if (isExternalVideo({ id: videoId })) return;
     const current = metadataByVideoIdRef.current;
     const old = current[videoId];
     if (old && old.duration === metadata.duration && old.width === metadata.width && old.height === metadata.height && old.frameRate === metadata.frameRate && old.thumbnailUri === metadata.thumbnailUri) return;
@@ -2733,6 +2773,7 @@ export default function HomeScreen() {
     return { items: items.slice(0, 3), text: items.slice(0, 3).map((x) => `${x.label}: ${x.value}`).join(" | ") || "(no items)" };
   }, [browseChildren, browsePath, currentFolder, data.settings.sort, folderMode, folderVideos, folderView, sortFolderRows, sortedVideos, storageRoots, visibleFolders]);
   const markPlayed = useCallback((video: PlayerVideo) => {
+    if (isExternalVideo(video)) return;
     setData((previous) => {
       const folderId = video.albumId ?? "device";
       const marks = { ...previous.marks };
@@ -2742,10 +2783,23 @@ export default function HomeScreen() {
       return next;
     });
   }, []);
+  const closePlayer = useCallback(() => {
+    if (!selectedVideo) return;
+    const external = isExternalVideo(selectedVideo);
+    if (external) {
+      const token = Number(selectedVideo.id.slice("external:".length));
+      if (Number.isInteger(token)) clearPendingExternalVideo(token);
+    }
+    void ScreenOrientation.unlockAsync().catch(() => {});
+    setSelectedVideo(null);
+    setPlayerComponentKey(null);
+    resetPlayerPipSignals();
+    if (external) setTimeout(() => BackHandler.exitApp(), 0);
+  }, [resetPlayerPipSignals, selectedVideo]);
   const selectPlayerVideo = useCallback((next: PlayerVideo) => {
     if (Platform.OS !== "android" || !playerInPictureInPicture) setPlayerComponentKey(next.id);
     setSelectedVideo(next);
-  }, [playerInPictureInPicture]);
+  }, [playerInPictureInPicture, setPlayerComponentKey]);
   const toggleSelection = (video: PlayerVideo) => setSelectedIds((current) => current.includes(video.id) ? current.filter((id) => id !== video.id) : [...current, video.id]);
   const markSelected = (mark: MarkState | null) => {
     setData((previous) => {
@@ -3848,7 +3902,7 @@ export default function HomeScreen() {
       {recycleBinBusy ? <View pointerEvents="none" style={styles.recycleBinBusyOverlay}><ActivityIndicator color={C.blue} /></View> : null}
       {recycleBinConfirm ? <View style={styles.recycleBinConfirmBackdrop}><Pressable style={StyleSheet.absoluteFill} onPress={() => setRecycleBinConfirm(null)} /><View style={styles.registryDialog}><Text style={styles.registryDialogTitle}>{recycleBinConfirm === "all" ? "Permanently delete everything in the recycle bin? This can't be undone." : `Delete ${recycleBinSelectedPaths.length} ${recycleBinSelectedPaths.length === 1 ? "video" : "videos"} permanently? This can't be undone.`}</Text><View style={styles.recycleBinConfirmActions}><Pressable onPress={() => setRecycleBinConfirm(null)}><Text style={styles.recycleBinCancel}>Cancel</Text></Pressable><Pressable onPress={() => { const targets = recycleBinConfirm === "all" ? data.recycleBin : data.recycleBin.filter((entry) => recycleBinSelectedPaths.includes(entry.binnedPath)); void deleteRecycleBinEntries(targets); }}><Text style={styles.recycleBinDelete}>DELETE</Text></Pressable></View></View></View> : null}
     </SafeAreaView> : null}
-    {selectedVideo ? <PlayerModal key={playerComponentKey ?? selectedVideo.id} video={selectedVideo} resumeAt={data.progress[selectedVideo.id] ?? 0} playlist={playerPlaylist} playerLoop={playerLoop} setPlayerLoop={setPlayerLoop} playerShuffle={playerShuffle} setPlayerShuffle={setPlayerShuffle} isInPictureInPicture={playerInPictureInPicture} onPiPSignal={reportPlayerPipSignal} portraitTopInset={portraitStatusInset} onClose={() => { void ScreenOrientation.unlockAsync().catch(() => {}); setSelectedVideo(null); setPlayerComponentKey(null); resetPlayerPipSignals(); }} onSelect={selectPlayerVideo} onProgress={persistProgress} onPlaybackStarted={markPlayed} onTapDiagnostic={setLastPlayerTap} /> : null}
+    {selectedVideo ? <PlayerModal key={playerComponentKey ?? selectedVideo.id} video={selectedVideo} resumeAt={isExternalVideo(selectedVideo) ? 0 : data.progress[selectedVideo.id] ?? 0} playlist={playerPlaylist} playerLoop={playerLoop} setPlayerLoop={setPlayerLoop} playerShuffle={playerShuffle} setPlayerShuffle={setPlayerShuffle} isInPictureInPicture={playerInPictureInPicture} onPiPSignal={reportPlayerPipSignal} portraitTopInset={portraitStatusInset} onClose={closePlayer} onSelect={selectPlayerVideo} onProgress={persistProgress} onPlaybackStarted={markPlayed} onTapDiagnostic={setLastPlayerTap} /> : null}
   </View>;
 }
 

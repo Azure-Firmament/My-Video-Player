@@ -64,7 +64,7 @@ const config: ExpoConfig & { logoUrl: string } = {
   owner: "Azure-Firmament",
   name: env.appName,
   slug: env.appSlug,
-  version: "1.0.39",
+  version: "1.0.40",
   extra: {
     ...publicRuntime,
     eas: {
@@ -102,6 +102,14 @@ const config: ExpoConfig & { logoUrl: string } = {
           },
         ],
         category: ["BROWSABLE", "DEFAULT"],
+      },
+      {
+        action: "VIEW",
+        data: [
+          { scheme: "content", mimeType: "video/*" },
+          { scheme: "file", mimeType: "video/*" },
+        ],
+        category: ["DEFAULT"],
       },
     ],
   },
