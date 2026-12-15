@@ -1623,13 +1623,13 @@ function PlayerModal({
       const value = Math.max(0.05, Math.min(1, start.brightness - dy / viewportHeight));
       void Brightness.setBrightnessAsync(value).catch(() => {});
       setLevelIndicator({ kind: "brightness", level: value });
-      setGestureHint(`Brightness  ${Math.round(value * 100)}%`);
+      setGestureHint("");
     } else if (start.mode === "volume") {
       setSeekReadout(null);
       const value = Math.max(0, Math.min(1, start.volume - dy / viewportHeight));
       setPlayerVolume(player, value);
       setLevelIndicator({ kind: "volume", level: value });
-      setGestureHint(`Volume  ${Math.round(value * 100)}%`);
+      setGestureHint("");
     }
   };
   const finishGesture = (touchCount = 0) => {
@@ -1887,7 +1887,7 @@ function PlayerModal({
         <MCI name={sideSeekIndicator.direction < 0 ? "rewind" : "fast-forward"} size={22} color="#FFFFFF" style={styles.sideSeekIcon} />
         <Text style={styles.sideSeekLabel}>{`${sideSeekIndicator.seconds}s`}</Text>
       </View> : null}
-      {levelIndicator ? <View pointerEvents="none" style={{ position: "absolute", top: "50%", left: levelIndicator.kind === "brightness" ? safeInsets.left + 37 : undefined, right: levelIndicator.kind === "volume" ? safeInsets.right + 37 : undefined, width: 48, height: 165, marginTop: -82.5, borderRadius: 10, backgroundColor: "rgba(0,0,0,0.45)", zIndex: 40 }}>
+      {levelIndicator ? <View pointerEvents="none" style={{ position: "absolute", top: "50%", left: levelIndicator.kind === "volume" ? safeInsets.left + 37 : undefined, right: levelIndicator.kind === "brightness" ? safeInsets.right + 37 : undefined, width: 48, height: 165, marginTop: -82.5, borderRadius: 10, backgroundColor: "rgba(0,0,0,0.45)", zIndex: 40 }}>
         <Text style={{ position: "absolute", top: 4, width: 48, color: "#FFFFFF", fontSize: 14, lineHeight: 18, fontWeight: "600", textAlign: "center" }}>{`${Math.round(levelIndicator.level * 100)}%`}</Text>
         <View style={{ position: "absolute", top: 30, left: 21.75, width: 4.5, height: 105, borderRadius: 3, backgroundColor: "#4D4D4D", overflow: "hidden" }}>
           <View style={{ position: "absolute", bottom: 0, left: 0, width: 4.5, height: Math.max(0, Math.min(105, levelIndicator.level * 105)), borderRadius: 3, backgroundColor: "#3C8CEF" }} />
