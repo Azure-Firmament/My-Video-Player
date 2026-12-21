@@ -1901,9 +1901,9 @@ function PlayerModal({
           <Text style={{ color: "#FFFFFF", fontSize: 54, lineHeight: 54, fontWeight: "600", textShadowColor: "rgba(0,0,0,0.35)", textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 4 }}>{formatSeekReadoutTime(seekReadout.target)}</Text>
           <Text style={{ color: "#FFFFFF", fontSize: 35, lineHeight: 42, fontWeight: "600", marginTop: -7, textShadowColor: "rgba(0,0,0,0.35)", textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 4 }}>{`[${formatSeekReadoutDelta(seekReadout.delta)}]`}</Text>
         </View>
-        {duration > 0 && Number.isFinite(duration) ? <View style={{ position: "absolute", left: 56, right: 56, bottom: safeInsets.bottom + 21, flexDirection: "row", alignItems: "center" }}>
+        {(!controls || locked) && duration > 0 && Number.isFinite(duration) ? <View style={{ position: "absolute", left: isLandscape ? 56 : 8, right: isLandscape ? 56 : 8, bottom: safeInsets.bottom + 21, flexDirection: "row", alignItems: "center" }}>
           <Text style={{ color: "#FFFFFF", fontSize: 13, lineHeight: 16, fontWeight: "400", fontVariant: ["tabular-nums"] }}>{formatSeekReadoutTime(seekReadout.target)}</Text>
-          <View style={{ flex: 1, height: 16, marginLeft: 26, marginRight: 26, justifyContent: "center" }}>
+          <View style={{ flex: 1, height: 16, marginLeft: isLandscape ? 26 : 12, marginRight: isLandscape ? 26 : 12, justifyContent: "center" }}>
             <View style={{ height: 3, borderRadius: 2, backgroundColor: "#4D4D4D" }}>
               <View style={{ width: `${seekReadoutProgress * 100}%`, height: 3, borderRadius: 2, backgroundColor: "#66BAFF" }} />
             </View>
