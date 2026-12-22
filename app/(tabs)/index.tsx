@@ -119,6 +119,23 @@ const QUICK_SPEED_COLLAPSE_MS = 1500;
 const ZOOM_LABEL_HIDE_MS = 1000;
 const QUICK_SPEED_STEPS = [0.25, 0.5, 1, 1.5, 2, 2.5, 3, 4] as const;
 const QUICK_SPEED_START_INDEX = QUICK_SPEED_STEPS.indexOf(2);
+const PLAYER_PREFS_KEY = "player-preferences.v1";
+const playerPrefs: { loop: number; shuffle: boolean; speed: number; fit: ZoomMode } = { loop: 0, shuffle: false, speed: 1, fit: "fit" };
+function savePlayerPrefs(patch: Partial<typeof playerPrefs>) {
+  Object.assign(playerPrefs, patch);
+  void AsyncStorage.setItem(PLAYER_PREFS_KEY, JSON.stringify(playerPrefs)).catch(() => {});
+}
+async function loadPlayerPrefs() {
+  try {
+    const raw = await AsyncStorage.getItem(PLAYER_PREFS_KEY);
+    const saved = raw ? JSON.parse(raw) : null;
+    if (!saved) return;
+    if (saved.loop === 0 || saved.loop === 1 || saved.loop === 2) playerPrefs.loop = saved.loop;
+    if (typeof saved.shuffle === "boolean") playerPrefs.shuffle = saved.shuffle;
+    if (typeof saved.speed === "number" && saved.speed >= 0.1 && saved.speed <= 8) playerPrefs.speed = saved.speed;
+    if (["fit", "stretch", "crop", "native"].includes(saved.fit)) playerPrefs.fit = saved.fit;
+  } catch {}
+}
 
 function formatFilenSignInTimingValue(milliseconds: number | null): string {
   return milliseconds === null ? "—" : `${(milliseconds / 1000).toFixed(1)}s`;
@@ -1056,7 +1073,7 @@ function PlayerModal({
   const usesLegacyAndroidPiP = supportsAndroidPiP && Number(Platform.Version) < 31;
   const [controls, setControls] = useState(true);
   const controlsRef = useRef(true);
-  const [speed, setSpeed] = useState(1);
+  const [speed, setSpeed] = useState(playerPrefs.speed);
   const [quickSpeedIndex, setQuickSpeedIndex] = useState(QUICK_SPEED_START_INDEX);
   const [quickSpeedPillMode, setQuickSpeedPillMode] = useState<QuickSpeedPillMode>(null);
   const [screenshotFeedback, setScreenshotFeedback] = useState<"saved" | "failed" | null>(null);
@@ -1070,7 +1087,7 @@ function PlayerModal({
   const [abOpen, setAbOpen] = useState(false);
   const [pointA, setPointA] = useState<number | null>(null);
   const [pointB, setPointB] = useState<number | null>(null);
-  const [fit, setFit] = useState<ZoomMode>("fit");
+  const [fit, setFit] = useState<ZoomMode>(playerPrefs.fit);
   const [zoomOpen, setZoomOpen] = useState(false);
   const [, forceZoomRender] = useReducer((revision: number) => revision + 1, 0);
   const [zoomLabel, setZoomLabel] = useState({ visible: false, percent: 100 });
@@ -1430,9 +1447,9 @@ function PlayerModal({
     screenshotLastTapAt.current = 0;
     setPointA(null);
     setPointB(null);
-    setSpeed(1);
+    setSpeed(playerPrefs.speed);
     setQuickSpeedIndex(QUICK_SPEED_START_INDEX);
-    setPlayerRate(player, 1);
+    setPlayerRate(player, playerPrefs.speed);
     setSpeedOpen(false);
     setAbOpen(false);
     setZoomOpen(false);
@@ -1459,7 +1476,7 @@ function PlayerModal({
     setPlaying(false);
     lastProgressBoundaryRef.current = null;
     pipDimensions.current = { width: video.width, height: video.height };
-    zoomController.setMode("fit");
+    zoomController.setMode(playerPrefs.fit);
     quickSpeedController.stop();
     const sourceSubscription = player.addListener("sourceLoad", () => {
       const nextDuration = player.duration || video.duration || 0;
@@ -1754,7 +1771,8 @@ function PlayerModal({
     return () => subscription.remove();
   }, [quickSpeedController]);
   const playerGesture = useMemo(() => createPlayerGesture(quickSpeedController, viewportWidth, zoomController), [quickSpeedController, viewportWidth, zoomController]);
-  const toggleFit = (value: ZoomMode) => { zoomController.setMode(value); setZoomOpen(false); };
+  useEffect(() => { savePlayerPrefs({ speed }); }, [speed]);
+  const toggleFit = (value: ZoomMode) => { zoomController.setMode(value); if (value !== "custom") savePlayerPrefs({ fit: value }); setZoomOpen(false); };
   const openZoomMenu = () => { setAbOpen(false); setSpeedOpen(false); setZoomOpen(true); };
   const openSpeedPanel = () => { setAbOpen(false); setZoomOpen(false); setSpeedOpen(true); };
   const toggleAbPanel = () => { setSpeedOpen(false); setZoomOpen(false); setAbOpen((value) => !value); };
@@ -1991,6 +2009,13 @@ export default function HomeScreen() {
   const extensionBaseRef = useRef<string[]>([]);
   const [playerLoop, setPlayerLoop] = useState(0);
   const [playerShuffle, setPlayerShuffle] = useState(false);
+  const [playerPrefsReady, setPlayerPrefsReady] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    void loadPlayerPrefs().then(() => { if (!alive) return; setPlayerLoop(playerPrefs.loop); setPlayerShuffle(playerPrefs.shuffle); setPlayerPrefsReady(true); });
+    return () => { alive = false; };
+  }, []);
+  useEffect(() => { if (playerPrefsReady) savePlayerPrefs({ loop: playerLoop, shuffle: playerShuffle }); }, [playerPrefsReady, playerLoop, playerShuffle]);
   const [selectedVideo, setSelectedVideo] = useState<PlayerVideo | null>(null);
   const pendingExternalVideo = useSyncExternalStore(subscribeToPendingExternalVideo, getPendingExternalVideo, getPendingExternalVideo);
   const [playerInPictureInPicture, setPlayerInPictureInPicture] = useState(false);
@@ -3863,43 +3888,15 @@ export default function HomeScreen() {
         <Text style={[styles.settingsSectionTitle, filenAccountStyles.firstSectionTitle]}>STORAGE</Text>
         <Text style={styles.settingsInfoRow}>{allFilesGranted ? "All files access is granted. The direct scan can search exposed internal, SD-card and USB storage paths." : "All files access is not granted. Device scanning will use Android’s media index and saved folder grants."}</Text>
         {Platform.OS === "android" && Number(Platform.Version) >= 30 ? <Pressable accessibilityRole="button" style={styles.settingsRow} onPress={() => { void openAllFilesAccessSettings(); }}><View style={{ flex: 1 }}><Text style={styles.settingsRowTitle}>{allFilesGranted ? "Review All files access" : "Allow All files access"}</Text><Text style={styles.settingsRowDetail}>Opens Android Settings. Return here to refresh the permission status.</Text></View><Ionicons name="chevron-forward" size={18} color={C.blue} /></Pressable> : Platform.OS === "android" ? <Text style={styles.settingsInfoRow}>Direct All files access requires Android 11 or later.</Text> : null}
-        <Pressable accessibilityRole="button" style={styles.settingsRow} onPress={() => { closeSettingsModal(); setTimeout(() => { void scan(true, "Rescanning the library because you requested it."); }, 0); }}><View style={{ flex: 1 }}><Text style={styles.settingsRowTitle}>Rescan now</Text><Text style={styles.settingsRowDetail}>Refresh the saved library from accessible storage.</Text></View><Ionicons name="chevron-forward" size={18} color={C.blue} /></Pressable>
         <Pressable accessibilityRole="button" style={styles.settingsRow} onPress={openExtensionRegistry}><View style={{ flex: 1 }}><Text style={styles.settingsRowTitle}>File extensions</Text><Text style={styles.settingsRowDetail}>Select file extensions for folder scanning.</Text></View><Ionicons name="chevron-forward" size={18} color={C.blue} /></Pressable>
 
         <Text style={styles.settingsSectionTitle}>RECYCLE BIN</Text>
         <Pressable accessibilityRole="switch" accessibilityState={{ checked: draft.recycleBin }} style={styles.settingsToggleRow} onPress={() => setDraft((value) => ({ ...value, recycleBin: !value.recycleBin }))}><View style={{ flex: 1, paddingRight: 12 }}><Text style={styles.settingsRowTitle}>Recycle bin</Text><Text style={styles.settingsRowDetail}>Deleted videos are moved to the recycle bin instead of being deleted permanently.</Text></View><View style={[styles.switch, draft.recycleBin && styles.switchOn]}><View style={[styles.knob, draft.recycleBin && styles.knobOn]} /></View></Pressable>
         <Pressable accessibilityRole="button" accessibilityLabel="Open Recycle bin" style={styles.settingsRow} onPress={openRecycleBin}><Text style={styles.settingsSummaryText}>{data.recycleBin.length ? `${data.recycleBin.length} ${data.recycleBin.length === 1 ? "video" : "videos"} · ${formatRecycleBinSize(data.recycleBin.reduce((total, entry) => total + Math.max(0, entry.size), 0))}` : "Empty"}</Text><Ionicons name="chevron-forward" size={18} color={C.blue} /></Pressable>
 
-        <View style={styles.settingsSectionHeader}><Text style={styles.settingsSectionHeading}>FOLDERS</Text><Pressable accessibilityRole="button" style={styles.settingsTextActionHitArea} onPress={() => void scanFolder()} disabled={busy}><Text style={styles.settingsActionText}>Add folder</Text></Pressable></View>
-        {grantedFolders.length ? grantedFolders.map((grant) => <View key={grant.uri} style={styles.settingsRow}><View style={{ flex: 1, minWidth: 0 }}><Text style={styles.settingsRowTitle}>{grant.name}</Text><Text style={styles.settingsRowDetail} numberOfLines={2}>{grant.uri}</Text><Text style={styles.settingsRowDetail}>{grant.videos.length} saved video results</Text></View><Pressable accessibilityRole="button" accessibilityLabel={`Remove ${grant.name}`} style={styles.settingsTextActionHitArea} onPress={() => { const remaining = grantedFoldersRef.current.filter((item) => item.uri !== grant.uri); const removed = new Set(grant.videos.map((video) => video.id)); const nextVideos = videosRef.current.filter((video) => !removed.has(video.id)); const nextFolders = foldersRef.current.map((folder) => ({ ...folder, videos: folder.videos.filter((video) => !removed.has(video.id)) })).filter((folder) => folder.videos.length > 0); commitLibrary(nextVideos, nextFolders, remaining); }}><Text style={styles.settingsActionText}>Remove</Text></Pressable></View>) : <Text style={styles.settingsInfoRow}>No saved folders.</Text>}
-
         <Text style={styles.settingsSectionTitle}>DATA</Text>
         <View style={styles.settingsRow}><View style={{ flex: 1 }}><Text style={styles.settingsRowTitle}>Import settings</Text><Text style={styles.settingsRowDetail}>Restore preferences from a My Video Player JSON file</Text></View><Pressable accessibilityRole="button" style={styles.settingsTextActionHitArea} onPress={() => void importSettings()}><Text style={styles.settingsActionText}>Import</Text></Pressable></View>
         <View style={styles.settingsRow}><View style={{ flex: 1 }}><Text style={styles.settingsRowTitle}>Export settings</Text><Text style={styles.settingsRowDetail}>Share a backup of these preferences</Text></View><Pressable accessibilityRole="button" style={styles.settingsTextActionHitArea} onPress={() => void exportSettings()}><Text style={styles.settingsActionText}>Export</Text></Pressable></View>
-
-        <Pressable accessibilityRole="button" accessibilityState={{ expanded: settingsDiagnosticsExpanded }} style={styles.settingsSectionHeader} onPress={() => setSettingsDiagnosticsExpanded((expanded) => !expanded)}><Text style={styles.settingsSectionHeading}>DIAGNOSTICS</Text><Ionicons name="chevron-forward" size={18} color={C.secondary} style={settingsDiagnosticsExpanded ? styles.settingsChevronExpanded : undefined} /></Pressable>
-        {settingsDiagnosticsExpanded ? <View style={styles.settingsDiagnosticContent}>
-          <Text style={styles.settingsDiagnosticLine}>Last sign-in timing (temporary): {formatFilenSignInTiming(filenSignInTiming)}</Text>
-          <Text style={styles.settingsDiagnosticLine}>Key derivation: {filenKeyDerivationMode === "native" ? "native" : filenKeyDerivationMode === "javascript-fallback" ? "JavaScript (fallback)" : "not run"}</Text>
-          <Text style={styles.settingsDiagnosticLabel}>Player tap diagnostics</Text>
-          <Text style={styles.settingsDiagnosticLine}>Zone: {lastPlayerTap.zone} · gesture: {lastPlayerTap.gesture} · controls: {lastPlayerTap.controlsBefore ? "visible" : "hidden"} → {lastPlayerTap.controlsAfter ? "visible" : "hidden"} · handler {lastPlayerTap.handlerRan ? "ran" : "did not run"} ({lastPlayerTap.handler})</Text>
-          <Text style={styles.settingsDiagnosticLine}>PiP: {playerPipDiagnostic.lastEvent} at {playerPipDiagnostic.eventTime} · window {Math.round(playerPipDiagnostic.windowWidth)}×{Math.round(playerPipDiagnostic.windowHeight)} · screen {Math.round(playerPipDiagnostic.screenWidth)}×{Math.round(playerPipDiagnostic.screenHeight)} · isInPip: {playerInPictureInPicture ? "yes" : "no"}</Text>
-          <Text style={styles.settingsDiagnosticLabel}>View and sort diagnostics</Text>
-          <Text style={styles.settingsDiagnosticLine}>Mode: {data.settings.mode} · Sort: {data.settings.sort} · Direction: {data.settings.ascending ? "ascending" : "descending"}</Text>
-          <Text style={styles.settingsDiagnosticLine}>First sort values: {sortDiagnosticDisplayText}</Text>
-          <Text style={styles.settingsDiagnosticLabel}>Last folder scan diagnostics</Text>
-          <Text style={styles.settingsDiagnosticLine}>Last folder tapped</Text>
-          <Text style={styles.settingsDiagnosticLine}>Key: {lastFolderTap.key || "(none)"} · videos found: {lastFolderTap.videoCount}</Text>
-          <Text style={styles.settingsDiagnosticLine}>Opened-folder rows: {lastFolderTap.rowCount} · type: {lastFolderTap.rowType}</Text>
-          {lastFolderTap.rowCount === 0 ? <Text style={styles.settingsDiagnosticLine}>Empty reason: {lastFolderTap.emptyReason}</Text> : null}
-          {lastFolderScanDebug.length ? <>
-            <Text style={styles.settingsDiagnosticLine}>Picker: {lastFolderScanDebug[0].pickerResult}</Text>
-            <Text style={styles.settingsDiagnosticLine}>Root URI: {lastFolderScanDebug[0].rootUri ?? "(none)"}</Text>
-            <Text style={styles.settingsDiagnosticLine}>Stage reached: {lastFolderScanDebug[0].stage}</Text>
-            <Text style={styles.settingsDiagnosticLine}>First error: {lastFolderScanDebug[0].firstError ?? "none"}</Text>
-            {lastFolderScanDebug.slice(1).map((item, index) => <View key={`${item.folder}-${index}`} style={styles.settingsDiagnosticGroup}><Text style={styles.settingsDiagnosticLine}>{item.folder}</Text><Text style={styles.settingsDiagnosticLine}>Entries {item.entriesSeen} · folders entered {item.foldersEntered} · matched {item.filesMatched}</Text><Text style={styles.settingsDiagnosticLine}>Dropped: {Object.entries(item.dropped).map(([reason, count]) => `${reason} (${count})`).join("; ") || "none"}</Text></View>)}
-          </> : <Text style={styles.settingsDiagnosticLine}>No folder scan diagnostics yet. Run Add folder to record the latest scan.</Text>}
-        </View> : null}
         <Text style={styles.settingsFooterNote}>Preferences and playback history stay on this device.</Text>
       </ScrollView><View style={styles.modalActions}><Pressable style={[styles.cancelButton, filenRestorePhase === "restoring" && styles.disabledButton]} disabled={filenRestorePhase === "restoring"} onPress={() => { setDraft(data.settings); closeSettingsModal(); }}><Text style={styles.cancelText}>Cancel</Text></Pressable><Pressable style={[styles.primaryButton, filenRestorePhase === "restoring" && styles.disabledButton]} disabled={filenRestorePhase === "restoring"} onPress={() => { const settings = normalizeSettings(draft); saveSettings(settings); closeSettingsModal(); setNotice("Saved successfully"); setTimeout(() => setNotice(""), 1800); if (filenAccountEmail) { setFilenBackupRunning(true); filenBackupRunningRef.current = true; queueFilenSettingsBackup(settings, Constants.expoConfig?.version ?? "", (running, status) => { setFilenBackupRunning(running); filenBackupRunningRef.current = running; if (status) setFilenBackupStatus(status); }); } }}><Text style={styles.primaryButtonText}>Done</Text></Pressable></View>
       {filenSignInPageOpen ? <View style={[filenAccountStyles.signInPage, { paddingTop: safeInsets.top }]}>
@@ -3961,7 +3958,7 @@ export default function HomeScreen() {
       {recycleBinBusy ? <View pointerEvents="none" style={styles.recycleBinBusyOverlay}><ActivityIndicator color={C.blue} /></View> : null}
       {recycleBinConfirm ? <View style={styles.recycleBinConfirmBackdrop}><Pressable style={StyleSheet.absoluteFill} onPress={() => setRecycleBinConfirm(null)} /><View style={styles.registryDialog}><Text style={styles.registryDialogTitle}>{recycleBinConfirm === "all" ? "Permanently delete everything in the recycle bin? This can't be undone." : `Delete ${recycleBinSelectedPaths.length} ${recycleBinSelectedPaths.length === 1 ? "video" : "videos"} permanently? This can't be undone.`}</Text><View style={styles.recycleBinConfirmActions}><Pressable onPress={() => setRecycleBinConfirm(null)}><Text style={styles.recycleBinCancel}>Cancel</Text></Pressable><Pressable onPress={() => { const targets = recycleBinConfirm === "all" ? data.recycleBin : data.recycleBin.filter((entry) => recycleBinSelectedPaths.includes(entry.binnedPath)); void deleteRecycleBinEntries(targets); }}><Text style={styles.recycleBinDelete}>DELETE</Text></Pressable></View></View></View> : null}
     </SafeAreaView> : null}
-    {selectedVideo ? <PlayerModal key={playerComponentKey ?? selectedVideo.id} video={selectedVideo} resumeAt={isExternalVideo(selectedVideo) ? 0 : data.progress[selectedVideo.id] ?? 0} playlist={playerPlaylist} playerLoop={playerLoop} setPlayerLoop={setPlayerLoop} playerShuffle={playerShuffle} setPlayerShuffle={setPlayerShuffle} isInPictureInPicture={playerInPictureInPicture} onPiPSignal={reportPlayerPipSignal} portraitTopInset={portraitStatusInset} onClose={closePlayer} onSelect={selectPlayerVideo} onProgress={persistProgress} onPlaybackStarted={markPlayed} onTapDiagnostic={setLastPlayerTap} /> : null}
+    {selectedVideo && playerPrefsReady ? <PlayerModal key={playerComponentKey ?? selectedVideo.id} video={selectedVideo} resumeAt={isExternalVideo(selectedVideo) ? 0 : data.progress[selectedVideo.id] ?? 0} playlist={playerPlaylist} playerLoop={playerLoop} setPlayerLoop={setPlayerLoop} playerShuffle={playerShuffle} setPlayerShuffle={setPlayerShuffle} isInPictureInPicture={playerInPictureInPicture} onPiPSignal={reportPlayerPipSignal} portraitTopInset={portraitStatusInset} onClose={closePlayer} onSelect={selectPlayerVideo} onProgress={persistProgress} onPlaybackStarted={markPlayed} onTapDiagnostic={setLastPlayerTap} /> : null}
   </View>;
 }
 
