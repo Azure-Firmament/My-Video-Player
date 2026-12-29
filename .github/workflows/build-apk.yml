@@ -39,6 +39,34 @@ jobs:
         working-directory: android
         run: ./gradlew assembleRelease --no-daemon -PreactNativeArchitectures=arm64-v8a
 
+      - name: Sign with the new key (rotated from the debug key)
+        env:
+          NEW_KEYSTORE_BASE64: ${{ secrets.NEW_KEYSTORE_BASE64 }}
+          NEW_PASSWORD: ${{ secrets.NEW_KEY_PASSWORD }}
+        run: |
+          if [ -z "$NEW_KEYSTORE_BASE64" ] || [ -z "$NEW_PASSWORD" ]; then
+            echo "A signing secret is missing"
+            exit 1
+          fi
+          NEW="$RUNNER_TEMP/new.jks"
+          LINEAGE="$RUNNER_TEMP/lineage.bin"
+          OLD=android/app/debug.keystore
+          echo "$NEW_KEYSTORE_BASE64" | base64 -d > "$NEW"
+          APKSIGNER=$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+
+          "$APKSIGNER" rotate --out "$LINEAGE" \
+            --old-signer --ks "$OLD" --ks-key-alias androiddebugkey --ks-pass pass:android --key-pass pass:android \
+            --new-signer --ks "$NEW" --ks-key-alias newkey --ks-pass env:NEW_PASSWORD --key-pass env:NEW_PASSWORD
+
+          for APK in android/app/build/outputs/apk/release/*.apk; do
+            "$APKSIGNER" sign --lineage "$LINEAGE" --rotation-min-sdk-version 28 \
+              --ks "$OLD" --ks-key-alias androiddebugkey --ks-pass pass:android --key-pass pass:android \
+              --next-signer --ks "$NEW" --ks-key-alias newkey --ks-pass env:NEW_PASSWORD --key-pass env:NEW_PASSWORD \
+              "$APK"
+            "$APKSIGNER" verify --print-certs "$APK"
+          done
+          rm -f "$NEW"
+
       - uses: actions/upload-artifact@v4
         with:
           name: my-video-player-apk
