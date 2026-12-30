@@ -120,6 +120,13 @@ const ZOOM_LABEL_HIDE_MS = 1000;
 const QUICK_SPEED_STEPS = [0.25, 0.5, 1, 1.5, 2, 2.5, 3, 4] as const;
 const QUICK_SPEED_START_INDEX = QUICK_SPEED_STEPS.indexOf(2);
 const PLAYER_PREFS_KEY = "player-preferences.v1";
+function isStreamVideo(video: { id: string }): boolean { return video.id.startsWith("external:stream-"); }
+function streamContentType(uri: string): "hls" | "dash" | "progressive" {
+  const path = uri.split(/[?#]/)[0].toLowerCase();
+  if (path.endsWith(".m3u8")) return "hls";
+  if (path.endsWith(".mpd")) return "dash";
+  return "progressive";
+}
 const playerPrefs: { loop: number; shuffle: boolean; speed: number; fit: ZoomMode } = { loop: 0, shuffle: false, speed: 1, fit: "fit" };
 function savePlayerPrefs(patch: Partial<typeof playerPrefs>) {
   Object.assign(playerPrefs, patch);
@@ -871,7 +878,7 @@ function EmptyResults({ title, detail, action, onAction }: { title: string; deta
 const folderListStyles = StyleSheet.create({
   card: { minHeight: 65, flexDirection: "row", alignItems: "center", paddingVertical: 6, gap: 17 },
   icon: { width: 65, height: 49, alignItems: "center", justifyContent: "center", position: "relative" },
-  countBadge: { position: "absolute", right: -10, top: -10, minWidth: 20, minHeight: 20, paddingHorizontal: 2, borderRadius: 10, backgroundColor: C.red, alignItems: "center", justifyContent: "center" },
+  countBadge: { position: "absolute", right: -10, top: -3, minWidth: 20, minHeight: 20, paddingHorizontal: 2, borderRadius: 10, backgroundColor: C.red, alignItems: "center", justifyContent: "center" },
   countText: { color: "#fff", fontSize: 11, fontWeight: "700" },
   info: { flex: 1, minWidth: 0, justifyContent: "center" },
   title: { color: C.text, fontSize: 15, lineHeight: 20, fontWeight: "400" },
@@ -1051,7 +1058,7 @@ function PlayerModal({
 }) {
   const externalVideo = isExternalVideo(video);
   const sourceUri = video.uri.startsWith("/") ? `file://${video.uri.split("/").map((part) => encodeURIComponent(part)).join("/")}` : video.uri;
-  const player = useVideoPlayer({ uri: sourceUri, contentType: "progressive" }, (instance) => {
+  const player = useVideoPlayer({ uri: sourceUri, contentType: streamContentType(sourceUri) }, (instance) => {
     instance.timeUpdateEventInterval = 1;
     instance.keepScreenOnWhilePlaying = true;
     instance.preservesPitch = true;
@@ -2077,6 +2084,35 @@ export default function HomeScreen() {
   }, []);
   const [playerComponentKey, setPlayerComponentKey] = useState<string | null>(null);
   const [playerPlaylist, setPlayerPlaylist] = useState<PlayerVideo[]>([]);
+  const [streamOpen, setStreamOpen] = useState(false);
+  const [streamUrl, setStreamUrl] = useState("");
+  const [streamError, setStreamError] = useState("");
+  const startStream = useCallback(() => {
+    const link = streamUrl.trim();
+    let parsed: URL | null = null;
+    try { parsed = new URL(link); } catch { parsed = null; }
+    if (!parsed || (parsed.protocol !== "https:" && parsed.protocol !== "http:")) { setStreamError("Enter a valid link starting with http:// or https://"); return; }
+    const lastSegment = decodeURIComponent(parsed.pathname.split("/").filter(Boolean).pop() ?? "").trim();
+    const streamed: PlayerVideo = {
+      id: `external:stream-${Date.now()}`,
+      filename: lastSegment || parsed.hostname,
+      uri: link,
+      mediaType: "video",
+      width: 0,
+      height: 0,
+      duration: 0,
+      creationTime: 0,
+      modificationTime: 0,
+      albumId: "external",
+      folderPath: "",
+      fileSize: 0,
+    };
+    setStreamOpen(false);
+    setPlayerPlaylist([streamed]);
+    setPlayerComponentKey(streamed.id);
+    resetPlayerPipSignals();
+    setSelectedVideo(streamed);
+  }, [resetPlayerPipSignals, streamUrl]);
   const takePendingExternalVideo = useCallback((pending: PendingExternalVideo) => {
     const externalVideo: PlayerVideo = {
       id: `external:${pending.token}`,
@@ -2878,7 +2914,7 @@ export default function HomeScreen() {
     setSelectedVideo(null);
     setPlayerComponentKey(null);
     resetPlayerPipSignals();
-    if (external) setTimeout(() => BackHandler.exitApp(), 0);
+    if (external && !isStreamVideo(selectedVideo)) setTimeout(() => BackHandler.exitApp(), 0);
   }, [resetPlayerPipSignals, selectedVideo]);
   const selectPlayerVideo = useCallback((next: PlayerVideo) => {
     if (Platform.OS !== "android" || !playerInPictureInPicture) setPlayerComponentKey(next.id);
@@ -3658,7 +3694,7 @@ export default function HomeScreen() {
       if (!directory) throw new Error("Local cache is not available.");
       const uri = `${directory}my-video-player-settings.json`;
       await FileSystem.writeAsStringAsync(uri, JSON.stringify(draft, null, 2), { encoding: FileSystem.EncodingType.UTF8 });
-      if (await Sharing.isAvailableAsync()) await Sharing.shareAsync(uri, { mimeType: "application/json", dialogTitle: "Export My Video Player settings" });
+      if (await Sharing.isAvailableAsync()) await Sharing.shareAsync(uri, { mimeType: "application/json", dialogTitle: "Export Azure Video Player settings" });
       else setNotice("Settings export saved to the app cache");
     } catch (error) { Alert.alert("Export failed", error instanceof Error ? error.message : "Please try again."); }
   };
@@ -3669,7 +3705,7 @@ export default function HomeScreen() {
       const text = await FileSystem.readAsStringAsync(file.assets[0].uri);
       const settings = normalizeSettings(JSON.parse(text));
       saveSettings(settings); setDraft(settings); closeSettingsModal(); setNotice("Settings imported on this device");
-    } catch (error) { Alert.alert("Import failed", error instanceof Error ? error.message : "Choose a valid My Video Player settings JSON file."); }
+    } catch (error) { Alert.alert("Import failed", error instanceof Error ? error.message : "Choose a valid Azure Video Player settings JSON file."); }
   };
   const showFileSortDiagnostics = !folderMode && (currentFolder !== null || !folderView);
   const sortDiagnosticDisplayText = sortDiagnostics.items.map(({ label, value }) => {
@@ -3694,13 +3730,13 @@ export default function HomeScreen() {
     <View style={styles.header}>
       {currentFolder !== null || (folderMode && browsePath) ? <IconButton name="arrow-back" label="Back" onPress={() => { if (!goBackFolders()) setCurrentFolder(null); }} /> : null}
       <View style={styles.titleWrap}><Text style={styles.screenTitle}>{screenTitle}</Text></View>
-      <IconButton name="options-outline" label="View options" onPress={openView} /><IconButton name="settings-outline" label="Settings" onPress={() => { setDraft(data.settings); setSettingsDiagnosticsExpanded(false); setShowSettings(true); }} />
+      <IconButton name="link-outline" label="Stream online video" onPress={() => { setStreamUrl(""); setStreamError(""); setStreamOpen(true); }} /><IconButton name="options-outline" label="View options" onPress={openView} /><IconButton name="settings-outline" label="Settings" onPress={() => { setDraft(data.settings); setSettingsDiagnosticsExpanded(false); setShowSettings(true); }} />
     </View>
     {notice ? <View style={styles.notice}><Text style={styles.noticeText}>{notice}</Text><Pressable onPress={() => setNotice("")}><Ionicons name="close" size={16} color={C.secondary} /></Pressable></View> : null}
     {scanProgress ? <View style={styles.notice}><ActivityIndicator size="small" color={C.blue} /><Text numberOfLines={1} style={styles.noticeText}>Scanning {scanProgress.foldersScanned} folders · {scanProgress.currentPath}</Text></View> : null}
     {!loaded ? <View style={styles.center}><ActivityIndicator color={C.blue} /></View> : !scanned ? <View style={styles.emptyState}>
       <View style={styles.emptyGlyph}><Ionicons name="play" size={38} color={C.blue} /></View><Text style={styles.emptyTitle}>Your videos, kept local.</Text>
-      <Text style={styles.emptyBody}>Scan this device to find videos already stored on it. My Video Player plays them directly—your media never leaves your device.</Text>
+      <Text style={styles.emptyBody}>Scan this device to find videos already stored on it. Azure Video Player plays them directly—your media never leaves your device.</Text>
       {Platform.OS === "web" ? <Text style={styles.permissionHint}>Device scanning and playback require the Android app.</Text> : null}
       <Pressable onPress={() => void scan()} disabled={busy || Platform.OS === "web"} style={[styles.primaryButton, (busy || Platform.OS === "web") && styles.disabledButton]}>{busy ? <ActivityIndicator color="#fff" /> : <Ionicons name="scan-outline" size={19} color="#fff" />}<Text style={styles.primaryButtonText}>{busy ? "Scanning…" : "Scan this device"}</Text></Pressable>
       {Platform.OS === "android" ? <Pressable onPress={() => void scanFolder()} disabled={busy} style={styles.secondaryScanButton}><Ionicons name="folder-open-outline" size={17} color={C.blue} /><Text style={styles.secondaryScanText}>Choose a storage folder</Text></Pressable> : null}
@@ -3775,6 +3811,29 @@ export default function HomeScreen() {
       </View></View>
     </Modal>
 
+    <Modal visible={streamOpen} transparent animationType="fade" onRequestClose={() => setStreamOpen(false)} statusBarTranslucent>
+      <View style={styles.transferModalBackdrop}><View style={styles.transferDialog}>
+        <Text style={styles.transferDialogTitle}>Stream online video</Text>
+        <TextInput
+          value={streamUrl}
+          onChangeText={(value) => { setStreamUrl(value); setStreamError(""); }}
+          placeholder="Paste the video link"
+          placeholderTextColor={C.tertiary}
+          autoCapitalize="none"
+          autoCorrect={false}
+          autoFocus
+          keyboardType="url"
+          returnKeyType="go"
+          onSubmitEditing={startStream}
+          style={styles.registryInput}
+        />
+        {streamError ? <Text style={{ color: C.red, fontSize: 13, marginTop: 8 }}>{streamError}</Text> : null}
+        <View style={{ flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 24, marginTop: 22 }}>
+          <Pressable onPress={() => setStreamOpen(false)}><Text style={{ color: C.blue, fontSize: 13, fontWeight: "700", letterSpacing: 0.4 }}>CANCEL</Text></Pressable>
+          <Pressable onPress={startStream}><Text style={{ color: C.blue, fontSize: 13, fontWeight: "700", letterSpacing: 0.4 }}>OK</Text></Pressable>
+        </View>
+      </View></View>
+    </Modal>
     <Modal visible={batchRenameOpen} transparent animationType="fade" onRequestClose={closeBatchRenameDialog} statusBarTranslucent>
       <View style={styles.transferModalBackdrop}><View style={styles.transferDialog}>
         <Text style={styles.transferDialogTitle}>Batch Rename</Text>
@@ -3895,7 +3954,7 @@ export default function HomeScreen() {
         <Pressable accessibilityRole="button" accessibilityLabel="Open Recycle bin" style={styles.settingsRow} onPress={openRecycleBin}><Text style={styles.settingsSummaryText}>{data.recycleBin.length ? `${data.recycleBin.length} ${data.recycleBin.length === 1 ? "video" : "videos"} · ${formatRecycleBinSize(data.recycleBin.reduce((total, entry) => total + Math.max(0, entry.size), 0))}` : "Empty"}</Text><Ionicons name="chevron-forward" size={18} color={C.blue} /></Pressable>
 
         <Text style={styles.settingsSectionTitle}>DATA</Text>
-        <View style={styles.settingsRow}><View style={{ flex: 1 }}><Text style={styles.settingsRowTitle}>Import settings</Text><Text style={styles.settingsRowDetail}>Restore preferences from a My Video Player JSON file</Text></View><Pressable accessibilityRole="button" style={styles.settingsTextActionHitArea} onPress={() => void importSettings()}><Text style={styles.settingsActionText}>Import</Text></Pressable></View>
+        <View style={styles.settingsRow}><View style={{ flex: 1 }}><Text style={styles.settingsRowTitle}>Import settings</Text><Text style={styles.settingsRowDetail}>Restore preferences from an Azure Video Player JSON file</Text></View><Pressable accessibilityRole="button" style={styles.settingsTextActionHitArea} onPress={() => void importSettings()}><Text style={styles.settingsActionText}>Import</Text></Pressable></View>
         <View style={styles.settingsRow}><View style={{ flex: 1 }}><Text style={styles.settingsRowTitle}>Export settings</Text><Text style={styles.settingsRowDetail}>Share a backup of these preferences</Text></View><Pressable accessibilityRole="button" style={styles.settingsTextActionHitArea} onPress={() => void exportSettings()}><Text style={styles.settingsActionText}>Export</Text></Pressable></View>
         <Text style={styles.settingsFooterNote}>Preferences and playback history stay on this device.</Text>
       </ScrollView><View style={styles.modalActions}><Pressable style={[styles.cancelButton, filenRestorePhase === "restoring" && styles.disabledButton]} disabled={filenRestorePhase === "restoring"} onPress={() => { setDraft(data.settings); closeSettingsModal(); }}><Text style={styles.cancelText}>Cancel</Text></Pressable><Pressable style={[styles.primaryButton, filenRestorePhase === "restoring" && styles.disabledButton]} disabled={filenRestorePhase === "restoring"} onPress={() => { const settings = normalizeSettings(draft); saveSettings(settings); closeSettingsModal(); setNotice("Saved successfully"); setTimeout(() => setNotice(""), 1800); if (filenAccountEmail) { setFilenBackupRunning(true); filenBackupRunningRef.current = true; queueFilenSettingsBackup(settings, Constants.expoConfig?.version ?? "", (running, status) => { setFilenBackupRunning(running); filenBackupRunningRef.current = running; if (status) setFilenBackupStatus(status); }); } }}><Text style={styles.primaryButtonText}>Done</Text></Pressable></View>
@@ -4014,7 +4073,7 @@ const styles = StyleSheet.create({
   emptyTitle: { color: C.text, fontSize: 22, fontWeight: "700", letterSpacing: -0.3, textAlign: "center" }, emptyBody: { maxWidth: 330, color: C.secondary, fontSize: 14, lineHeight: 21, textAlign: "center", marginTop: 10 }, permissionHint: { color: C.blue, textAlign: "center", fontSize: 12, marginTop: 14 }, secondaryScanButton: { minHeight: 42, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 7, marginTop: 9, paddingHorizontal: 16 }, secondaryScanText: { color: C.blue, fontSize: 13, fontWeight: "600" },
   primaryButton: { minHeight: 48, paddingHorizontal: 20, borderRadius: 13, backgroundColor: C.blue, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 9 }, disabledButton: { opacity: 0.55 }, primaryButtonText: { color: "#fff", fontSize: 14, fontWeight: "700" }, supportCaption: { color: C.tertiary, fontSize: 11, marginTop: 13 }, center: { flex: 1, alignItems: "center", justifyContent: "center" },
   listContent: { paddingHorizontal: 16, paddingBottom: 54 }, listFill: { flexGrow: 1 }, emptyList: { flexGrow: 1, justifyContent: "center" }, gridRow: { gap: 12 },
-  folderCard: { minHeight: 78, flex: 1, flexDirection: "row", alignItems: "center", gap: 13, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: C.line, paddingVertical: 14 }, folderGridCard: { maxWidth: "49%", minHeight: 128, alignItems: "flex-start", backgroundColor: C.surface, borderWidth: 1, borderColor: C.line, borderRadius: 16, padding: 13, flexDirection: "column", gap: 9 }, folderGlyph: { width: 44, height: 44, borderRadius: 14, backgroundColor: C.blueSoft, alignItems: "center", justifyContent: "center", position: "relative" }, folderCountBadge: { position: "absolute", right: -5, top: -5, minWidth: 17, height: 17, borderRadius: 9, paddingHorizontal: 4, backgroundColor: C.red, alignItems: "center", justifyContent: "center" }, folderCountText: { color: "#fff", fontSize: 9, fontWeight: "800" }, folderTitle: { color: C.text, fontSize: 14, fontWeight: "600", marginBottom: 3 }, folderMetaRow: { flexDirection: "row", alignItems: "center", gap: 7, marginTop: 3 }, folderCountLabel: { color: C.secondary, fontSize: 10 }, folderSizeChip: { overflow: "hidden", color: C.secondary, fontSize: 9, backgroundColor: C.chip, paddingHorizontal: 6, paddingVertical: 3, borderRadius: 6 }, folderPath: { color: C.tertiary, fontSize: 9, marginTop: 3 },
+  folderCard: { minHeight: 78, flex: 1, flexDirection: "row", alignItems: "center", gap: 13, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: C.line, paddingVertical: 14 }, folderGridCard: { maxWidth: "49%", minHeight: 128, alignItems: "flex-start", backgroundColor: C.surface, borderWidth: 1, borderColor: C.line, borderRadius: 16, padding: 13, flexDirection: "column", gap: 9 }, folderGlyph: { width: 44, height: 44, borderRadius: 14, backgroundColor: C.blueSoft, alignItems: "center", justifyContent: "center", position: "relative" }, folderCountBadge: { position: "absolute", right: -5, top: -2, minWidth: 17, height: 17, borderRadius: 9, paddingHorizontal: 4, backgroundColor: C.red, alignItems: "center", justifyContent: "center" }, folderCountText: { color: "#fff", fontSize: 9, fontWeight: "800" }, folderTitle: { color: C.text, fontSize: 14, fontWeight: "600", marginBottom: 3 }, folderMetaRow: { flexDirection: "row", alignItems: "center", gap: 7, marginTop: 3 }, folderCountLabel: { color: C.secondary, fontSize: 10 }, folderSizeChip: { overflow: "hidden", color: C.secondary, fontSize: 9, backgroundColor: C.chip, paddingHorizontal: 6, paddingVertical: 3, borderRadius: 6 }, folderPath: { color: C.tertiary, fontSize: 9, marginTop: 3 },
   rowTitle: { color: C.text, fontSize: 12, fontWeight: "600" }, rowDetail: { color: C.secondary, fontSize: 11, lineHeight: 16, marginTop: 3 }, videoRow: { minHeight: 86, flexDirection: "row", alignItems: "center", borderBottomWidth: StyleSheet.hairlineWidth, borderColor: C.line, paddingVertical: 11, gap: 12 }, listThumb: { width: 94, height: 62, backgroundColor: C.raised, borderRadius: 11, borderWidth: 1, borderColor: C.line, alignItems: "center", justifyContent: "center" },
   gridVideo: { width: "48%", marginBottom: 18 }, gridThumb: { aspectRatio: 1.55, backgroundColor: C.raised, borderRadius: 13, borderWidth: 1, borderColor: C.line, alignItems: "center", justifyContent: "center", position: "relative", overflow: "hidden" }, durationBadge: { position: "absolute", right: 6, bottom: 6, backgroundColor: "rgba(0,0,0,0.78)", paddingHorizontal: 6, paddingVertical: 3, borderRadius: 5 }, durationText: { color: "#fff", fontSize: 9, fontWeight: "600" }, lastDot: { position: "absolute", top: 7, left: 7, width: 8, height: 8, borderRadius: 6, backgroundColor: C.blue }, gridTitle: { color: C.text, fontSize: 12, lineHeight: 17, fontWeight: "600", marginTop: 8 }, gridMeta: { color: C.secondary, fontSize: 10, marginTop: 4 }, lastPlayed: { color: C.blue, fontWeight: "700" },
   noResults: { alignItems: "center", padding: 28, gap: 8 }, noResultsTitle: { color: C.text, fontSize: 15, fontWeight: "600", marginTop: 5 }, noResultsCopy: { color: C.secondary, fontSize: 12, textAlign: "center", lineHeight: 18, maxWidth: 280 },
