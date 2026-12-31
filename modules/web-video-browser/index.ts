@@ -1,8 +1,8 @@
-import { requireNativeViewManager } from "expo-modules-core";
+import { requireNativeModule, requireNativeViewManager } from "expo-modules-core";
 import type { ComponentType, Ref } from "react";
 import type { StyleProp, ViewStyle } from "react-native";
 
-export type FoundVideo = { url: string; referer: string; userAgent: string; cookie: string; title: string };
+export type FoundVideo = { url: string; referer: string; userAgent: string; cookie: string; title: string; page: string };
 export type BrowserPageState = { url: string; canGoBack: boolean; loading: boolean };
 export type WebVideoBrowserHandle = { goBack: () => Promise<void>; reload: () => Promise<void> };
 
@@ -16,3 +16,6 @@ type WebVideoBrowserProps = {
 };
 
 export const WebVideoBrowserView: ComponentType<WebVideoBrowserProps> = requireNativeViewManager("WebVideoBrowser");
+
+export const videoThumbnail = (url: string, headers: Record<string, string>): Promise<string> =>
+  requireNativeModule<{ thumbnail: (url: string, headers: Record<string, string>) => Promise<string> }>("WebVideoBrowser").thumbnail(url, headers);

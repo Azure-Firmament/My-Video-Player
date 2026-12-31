@@ -18,5 +18,5 @@ export function accentAlpha(alpha: number): string {
 export function tint(hex: string): string {
   if (!DYNAMIC_COLOUR_ENABLED || !state?.secondary) return hex;
   const channel = (value: string, index: number) => parseInt(value.slice(1 + index * 2, 3 + index * 2), 16);
-  return `#${[0, 1, 2].map((index) => Math.round(channel(hex, index) * 0.86 + channel(state.secondary, index) * 0.14).toString(16).padStart(2, "0")).join("")}`;
+  return `#${[0, 1, 2].map((index) => Math.round(channel(hex, index) * 0.66 + channel(state.secondary, index) * 0.34).toString(16).padStart(2, "0")).join("")}`;
 }
