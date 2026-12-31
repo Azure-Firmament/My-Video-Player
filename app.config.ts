@@ -6,7 +6,7 @@ import type { ExpoConfig } from "expo/config";
 // e.g., "my-app" created at 2024-01-15 10:30:45 -> "space.manus.my.app.t20240115103045"
 // Bundle ID can only contain letters, numbers, and dots
 // Android requires each dot-separated segment to start with a letter
-const rawBundleId = "space.manus.darkplay.t148818584262950";
+const rawBundleId = "com.azure.videoplayer";
 const bundleId =
   rawBundleId
     .replace(/[-_]/g, ".") // Replace hyphens/underscores with dots
@@ -25,6 +25,10 @@ const bundleId =
 // e.g., "space.manus.my.app.t20240115103045" -> "manus20240115103045"
 const timestamp = bundleId.split(".").pop()?.replace(/^t/, "") ?? "";
 const schemeFromBundleId = `manus${timestamp}`;
+
+// 1.0.41.48.06 gives version code 41480600.
+const appVersion = "1.0.41.48.06";
+const versionCode = appVersion.split(".").slice(2).reduce((code, part) => code * 100 + Number(part), 0) * 100;
 
 const env = {
   // App branding - update these values directly (do not use env vars)
@@ -64,7 +68,7 @@ const config: ExpoConfig & { logoUrl: string } = {
   owner: "Azure-Firmament",
   name: env.appName,
   slug: env.appSlug,
-  version: "1.0.41.48.05",
+  version: appVersion,
   extra: {
     ...publicRuntime,
     eas: {
@@ -83,6 +87,7 @@ const config: ExpoConfig & { logoUrl: string } = {
       }
   },
   android: {
+    versionCode,
     adaptiveIcon: {
       backgroundColor: "#000000",
       foregroundImage: "./assets/images/android-icon-foreground.png",

@@ -3,7 +3,7 @@ import { useImperativeHandle, useRef, useState, type Ref } from "react";
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
-import { ACCENT } from "@/lib/theme";
+import { ACCENT, tint } from "@/lib/theme";
 
 import { WebVideoBrowserView, type BrowserPageState, type FoundVideo, type WebVideoBrowserHandle } from "@/modules/web-video-browser";
 
@@ -34,7 +34,7 @@ export function WebVideoBrowserScreen({ ref, url, onClose, onVideoFound }: { ref
 }
 
 const styles = StyleSheet.create({
-  screen: { ...StyleSheet.absoluteFill, zIndex: 90, elevation: 90, backgroundColor: "#000000" },
+  screen: { ...StyleSheet.absoluteFill, zIndex: 90, elevation: 90, backgroundColor: tint("#000000") },
   header: { height: 52, flexDirection: "row", alignItems: "center", paddingHorizontal: 4 },
   button: { width: 42, height: 42, alignItems: "center", justifyContent: "center" },
   address: { flex: 1, color: "#8D8D93", fontSize: 13, marginHorizontal: 4 },

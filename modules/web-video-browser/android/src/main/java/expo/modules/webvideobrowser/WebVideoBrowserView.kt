@@ -223,7 +223,7 @@ class WebVideoBrowserView(context: Context, appContext: AppContext) : ExpoView(c
     val fallbackReferer = if (isWebAddress(page)) "${pageUri.scheme}://${pageUri.authority}/" else ""
     val cookie = CookieManager.getInstance().getCookie(url).orEmpty()
     val found = mapOf("url" to url, "referer" to (referer ?: fallbackReferer), "userAgent" to userAgent, "cookie" to cookie)
-    post { onVideoFound(found) }
+    post { onVideoFound(found + ("title" to webView.title.orEmpty())) }
     return true
   }
 }

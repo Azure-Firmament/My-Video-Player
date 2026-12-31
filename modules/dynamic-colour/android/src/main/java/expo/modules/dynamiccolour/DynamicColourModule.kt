@@ -17,16 +17,19 @@ class DynamicColourModule : Module() {
       var supported = false
       var accent = ""
       var accentSoft = ""
+      var secondary = ""
       if (context != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         supported = true
         accent = String.format("#%06X", 0xFFFFFF and context.getColor(android.R.color.system_accent1_400))
         accentSoft = String.format("#%06X", 0xFFFFFF and context.getColor(android.R.color.system_accent1_800))
+        secondary = String.format("#%06X", 0xFFFFFF and context.getColor(android.R.color.system_accent2_500))
       }
       mapOf(
         "supported" to supported,
         "enabled" to (preferences()?.getBoolean("enabled", false) ?: false),
         "accent" to accent,
-        "accentSoft" to accentSoft
+        "accentSoft" to accentSoft,
+        "secondary" to secondary
       )
     }
 

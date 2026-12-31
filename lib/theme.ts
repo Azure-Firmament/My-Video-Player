@@ -13,3 +13,10 @@ export const ACCENT_SEEK = DYNAMIC_COLOUR_ENABLED ? ACCENT : "#66BAFF";
 export function accentAlpha(alpha: number): string {
   return `${ACCENT}${Math.round(alpha * 255).toString(16).padStart(2, "0")}`;
 }
+
+// Mixes a little of the system's second accent colour into a dark colour.
+export function tint(hex: string): string {
+  if (!DYNAMIC_COLOUR_ENABLED || !state?.secondary) return hex;
+  const channel = (value: string, index: number) => parseInt(value.slice(1 + index * 2, 3 + index * 2), 16);
+  return `#${[0, 1, 2].map((index) => Math.round(channel(hex, index) * 0.86 + channel(state.secondary, index) * 0.14).toString(16).padStart(2, "0")).join("")}`;
+}
