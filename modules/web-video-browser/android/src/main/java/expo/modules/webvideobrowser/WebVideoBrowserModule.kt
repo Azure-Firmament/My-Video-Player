@@ -14,6 +14,10 @@ class WebVideoBrowserModule : Module() {
         view.load(url)
       }
 
+      Prop("desktop") { view: WebVideoBrowserView, desktop: Boolean ->
+        view.setDesktop(desktop)
+      }
+
       AsyncFunction("goBack") { view: WebVideoBrowserView ->
         view.goBack()
       }

@@ -42,6 +42,23 @@ private const val PLAY_WATCHER = """
 })();
 """
 
+private const val MOBILE_VIEWPORT = """
+(function () {
+  var meta = document.querySelector('meta[name="viewport"]');
+  if (meta && /device-width/.test(meta.content)) return;
+  if (!meta) { meta = document.createElement('meta'); meta.name = 'viewport'; (document.head || document.documentElement).appendChild(meta); }
+  meta.content = 'width=device-width, initial-scale=1';
+})();
+"""
+
+private const val DESKTOP_VIEWPORT = """
+(function () {
+  var meta = document.querySelector('meta[name="viewport"]');
+  if (!meta) { meta = document.createElement('meta'); meta.name = 'viewport'; (document.head || document.documentElement).appendChild(meta); }
+  meta.content = 'width=1280';
+})();
+"""
+
 private val AD_MARKERS = listOf("doubleclick.", "googlesyndication", "imasdk.", "adservice", "/vast", "exoclick", "adsystem", "/ads/", "/preroll")
 
 @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
@@ -60,7 +77,13 @@ class WebVideoBrowserView(context: Context, appContext: AppContext) : ExpoView(c
   @Volatile private var lastFoundAt = 0L
 
   private val webView = WebView(context)
-  private val userAgent: String = webView.settings.userAgentString
+  private val defaultUserAgent: String = webView.settings.userAgentString
+  // Drop the WebView markers so that sites treat this as an ordinary phone browser.
+  private val mobileUserAgent = defaultUserAgent.replace("; wv", "").replace("Version/4.0 ", "")
+  private val chromeVersion = Regex("Chrome/([0-9.]+)").find(defaultUserAgent)?.groupValues?.get(1) ?: "130.0.0.0"
+  private val desktopUserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeVersion Safari/537.36"
+  private var desktopMode = false
+  @Volatile private var userAgent = mobileUserAgent
   private val watchesAllFrames = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
 
   private inner class Bridge {
@@ -76,6 +99,10 @@ class WebVideoBrowserView(context: Context, appContext: AppContext) : ExpoView(c
     webView.settings.allowContentAccess = false
     webView.settings.loadWithOverviewMode = true
     webView.settings.useWideViewPort = true
+    webView.settings.userAgentString = mobileUserAgent
+    webView.settings.setSupportZoom(true)
+    webView.settings.builtInZoomControls = true
+    webView.settings.displayZoomControls = false
     // New windows are refused, which blocks pop-ups.
     webView.settings.setSupportMultipleWindows(true)
     CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
@@ -107,6 +134,7 @@ class WebVideoBrowserView(context: Context, appContext: AppContext) : ExpoView(c
 
       override fun onPageFinished(view: WebView, url: String?) {
         if (!watchesAllFrames) view.evaluateJavascript(PLAY_WATCHER, null)
+        view.evaluateJavascript(if (desktopMode) DESKTOP_VIEWPORT else MOBILE_VIEWPORT, null)
         report(url, false)
       }
 
@@ -121,6 +149,14 @@ class WebVideoBrowserView(context: Context, appContext: AppContext) : ExpoView(c
     if (released || url == requestedUrl) return
     requestedUrl = url
     webView.loadUrl(url)
+  }
+
+  fun setDesktop(desktop: Boolean) {
+    if (released || desktop == desktopMode) return
+    desktopMode = desktop
+    userAgent = if (desktop) desktopUserAgent else mobileUserAgent
+    webView.settings.userAgentString = userAgent
+    if (requestedUrl != null) webView.reload()
   }
 
   fun goBack() {

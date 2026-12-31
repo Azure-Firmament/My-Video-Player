@@ -9,6 +9,7 @@ export type WebVideoBrowserHandle = { goBack: () => Promise<void>; reload: () =>
 type WebVideoBrowserProps = {
   ref?: Ref<WebVideoBrowserHandle>;
   url: string;
+  desktop?: boolean;
   style?: StyleProp<ViewStyle>;
   onVideoFound: (event: { nativeEvent: FoundVideo }) => void;
   onPageState: (event: { nativeEvent: BrowserPageState }) => void;
