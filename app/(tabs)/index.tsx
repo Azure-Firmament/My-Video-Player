@@ -42,6 +42,8 @@ import * as Brightness from "expo-brightness";
 import * as ScreenOrientation from "expo-screen-orientation";
 import * as VideoThumbnails from "expo-video-thumbnails";
 import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
+import { WebVideoBrowserScreen, type WebVideoBrowserScreenHandle } from "@/components/web-video-browser-screen";
+import type { FoundVideo } from "@/modules/web-video-browser";
 import { getVideoMetadata, refreshVideoMetadataAfterThumbnailError, type VideoMetadata } from "@/lib/video-metadata-cache";
 import {
   extensionOf,
@@ -126,6 +128,25 @@ function streamContentType(uri: string): "hls" | "dash" | "progressive" {
   if (path.endsWith(".m3u8")) return "hls";
   if (path.endsWith(".mpd")) return "dash";
   return "progressive";
+}
+type StreamSource = { contentType?: "hls" | "dash" | "progressive"; headers?: Record<string, string> };
+const streamSources = new Map<string, StreamSource>();
+// Returns "direct" for a video link; anything else is treated as a web page.
+async function inspectStreamLink(link: string): Promise<{ direct: boolean; contentType?: StreamSource["contentType"] }> {
+  if (/\.(mp4|m3u8|mpd|webm|mkv|mov|m4v|avi|ts|3gp|flv)$/i.test(link.split(/[?#]/)[0])) return { direct: true };
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), 6000);
+  try {
+    const response = await fetch(link, { method: "HEAD", signal: abort.signal });
+    const type = (response.headers.get("content-type") ?? "").toLowerCase();
+    if (type.includes("mpegurl")) return { direct: true, contentType: "hls" };
+    if (type.includes("dash+xml")) return { direct: true, contentType: "dash" };
+    return { direct: type.startsWith("video/") };
+  } catch {
+    return { direct: false };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 const playerPrefs: { loop: number; shuffle: boolean; speed: number; fit: ZoomMode } = { loop: 0, shuffle: false, speed: 1, fit: "fit" };
 function savePlayerPrefs(patch: Partial<typeof playerPrefs>) {
@@ -1058,7 +1079,8 @@ function PlayerModal({
 }) {
   const externalVideo = isExternalVideo(video);
   const sourceUri = video.uri.startsWith("/") ? `file://${video.uri.split("/").map((part) => encodeURIComponent(part)).join("/")}` : video.uri;
-  const player = useVideoPlayer({ uri: sourceUri, contentType: streamContentType(sourceUri) }, (instance) => {
+  const streamSource = streamSources.get(video.id);
+  const player = useVideoPlayer({ uri: sourceUri, contentType: streamSource?.contentType ?? streamContentType(sourceUri), ...(streamSource?.headers ? { headers: streamSource.headers } : {}) }, (instance) => {
     instance.timeUpdateEventInterval = 1;
     instance.keepScreenOnWhilePlaying = true;
     instance.preservesPitch = true;
@@ -2087,15 +2109,20 @@ export default function HomeScreen() {
   const [streamOpen, setStreamOpen] = useState(false);
   const [streamUrl, setStreamUrl] = useState("");
   const [streamError, setStreamError] = useState("");
-  const startStream = useCallback(() => {
-    const link = streamUrl.trim();
-    let parsed: URL | null = null;
-    try { parsed = new URL(link); } catch { parsed = null; }
-    if (!parsed || (parsed.protocol !== "https:" && parsed.protocol !== "http:")) { setStreamError("Enter a valid link starting with http:// or https://"); return; }
-    const lastSegment = decodeURIComponent(parsed.pathname.split("/").filter(Boolean).pop() ?? "").trim();
+  const [browserUrl, setBrowserUrl] = useState<string | null>(null);
+  const [streamChecking, setStreamChecking] = useState(false);
+  const browserRef = useRef<WebVideoBrowserScreenHandle>(null);
+  const streamRequestRef = useRef(0);
+  const playStream = useCallback((link: string, source: StreamSource) => {
+    let name = "Video";
+    try {
+      const parsed = new URL(link);
+      name = parsed.hostname;
+      name = decodeURIComponent(parsed.pathname.split("/").filter(Boolean).pop() ?? "").trim() || name;
+    } catch {}
     const streamed: PlayerVideo = {
       id: `external:stream-${Date.now()}`,
-      filename: lastSegment || parsed.hostname,
+      filename: name,
       uri: link,
       mediaType: "video",
       width: 0,
@@ -2107,12 +2134,39 @@ export default function HomeScreen() {
       folderPath: "",
       fileSize: 0,
     };
-    setStreamOpen(false);
+    streamSources.clear();
+    streamSources.set(streamed.id, source);
     setPlayerPlaylist([streamed]);
     setPlayerComponentKey(streamed.id);
     resetPlayerPipSignals();
     setSelectedVideo(streamed);
-  }, [resetPlayerPipSignals, streamUrl]);
+  }, [resetPlayerPipSignals]);
+  const cancelStream = useCallback(() => {
+    streamRequestRef.current += 1;
+    setStreamChecking(false);
+    setStreamOpen(false);
+  }, []);
+  const startStream = useCallback(async () => {
+    const link = streamUrl.trim();
+    let parsed: URL | null = null;
+    try { parsed = new URL(link); } catch { parsed = null; }
+    if (!parsed || (parsed.protocol !== "https:" && parsed.protocol !== "http:")) { setStreamError("Enter a valid link starting with http:// or https://"); return; }
+    streamRequestRef.current += 1;
+    const request = streamRequestRef.current;
+    setStreamChecking(true);
+    const result = await inspectStreamLink(link);
+    if (request !== streamRequestRef.current) return;
+    setStreamChecking(false);
+    setStreamOpen(false);
+    if (result.direct) playStream(link, { contentType: result.contentType });
+    else setBrowserUrl(link);
+  }, [playStream, streamUrl]);
+  const playBrowserVideo = useCallback((found: FoundVideo) => {
+    const headers: Record<string, string> = { "User-Agent": found.userAgent };
+    if (found.referer) headers.Referer = found.referer;
+    if (found.cookie) headers.Cookie = found.cookie;
+    playStream(found.url, { headers });
+  }, [playStream]);
   const takePendingExternalVideo = useCallback((pending: PendingExternalVideo) => {
     const externalVideo: PlayerVideo = {
       id: `external:${pending.token}`,
@@ -2881,10 +2935,14 @@ export default function HomeScreen() {
         else setShowRecycleBin(false);
         return true;
       }
+      if (browserUrl) {
+        browserRef.current?.handleBack();
+        return true;
+      }
       return goBackFolders();
     });
     return () => subscription.remove();
-  }, [goBackFolders, recycleBinConfirm, showRecycleBin]);
+  }, [browserUrl, goBackFolders, recycleBinConfirm, showRecycleBin]);
 
   const sortDiagnostics = useMemo(() => {
     const items: { label: string; value: string }[] = folderMode
@@ -3811,26 +3869,27 @@ export default function HomeScreen() {
       </View></View>
     </Modal>
 
-    <Modal visible={streamOpen} transparent animationType="fade" onRequestClose={() => setStreamOpen(false)} statusBarTranslucent>
+    <Modal visible={streamOpen} transparent animationType="fade" onRequestClose={cancelStream} statusBarTranslucent>
       <View style={styles.transferModalBackdrop}><View style={styles.transferDialog}>
         <Text style={styles.transferDialogTitle}>Stream online video</Text>
         <TextInput
           value={streamUrl}
           onChangeText={(value) => { setStreamUrl(value); setStreamError(""); }}
-          placeholder="Paste the video link"
+          placeholder="Paste a video or web page link"
           placeholderTextColor={C.tertiary}
           autoCapitalize="none"
           autoCorrect={false}
           autoFocus
           keyboardType="url"
           returnKeyType="go"
-          onSubmitEditing={startStream}
+          onSubmitEditing={() => { if (!streamChecking) void startStream(); }}
           style={styles.registryInput}
         />
+        {streamChecking ? <Text style={{ color: C.secondary, fontSize: 13, marginTop: 8 }}>Checking link…</Text> : null}
         {streamError ? <Text style={{ color: C.red, fontSize: 13, marginTop: 8 }}>{streamError}</Text> : null}
         <View style={{ flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 24, marginTop: 22 }}>
-          <Pressable onPress={() => setStreamOpen(false)}><Text style={{ color: C.blue, fontSize: 13, fontWeight: "700", letterSpacing: 0.4 }}>CANCEL</Text></Pressable>
-          <Pressable onPress={startStream}><Text style={{ color: C.blue, fontSize: 13, fontWeight: "700", letterSpacing: 0.4 }}>OK</Text></Pressable>
+          <Pressable onPress={cancelStream}><Text style={{ color: C.blue, fontSize: 13, fontWeight: "700", letterSpacing: 0.4 }}>CANCEL</Text></Pressable>
+          <Pressable disabled={streamChecking} onPress={() => void startStream()}><Text style={{ color: C.blue, fontSize: 13, fontWeight: "700", letterSpacing: 0.4 }}>OK</Text></Pressable>
         </View>
       </View></View>
     </Modal>
@@ -4017,6 +4076,7 @@ export default function HomeScreen() {
       {recycleBinBusy ? <View pointerEvents="none" style={styles.recycleBinBusyOverlay}><ActivityIndicator color={C.blue} /></View> : null}
       {recycleBinConfirm ? <View style={styles.recycleBinConfirmBackdrop}><Pressable style={StyleSheet.absoluteFill} onPress={() => setRecycleBinConfirm(null)} /><View style={styles.registryDialog}><Text style={styles.registryDialogTitle}>{recycleBinConfirm === "all" ? "Permanently delete everything in the recycle bin? This can't be undone." : `Delete ${recycleBinSelectedPaths.length} ${recycleBinSelectedPaths.length === 1 ? "video" : "videos"} permanently? This can't be undone.`}</Text><View style={styles.recycleBinConfirmActions}><Pressable onPress={() => setRecycleBinConfirm(null)}><Text style={styles.recycleBinCancel}>Cancel</Text></Pressable><Pressable onPress={() => { const targets = recycleBinConfirm === "all" ? data.recycleBin : data.recycleBin.filter((entry) => recycleBinSelectedPaths.includes(entry.binnedPath)); void deleteRecycleBinEntries(targets); }}><Text style={styles.recycleBinDelete}>DELETE</Text></Pressable></View></View></View> : null}
     </SafeAreaView> : null}
+    {browserUrl ? <WebVideoBrowserScreen ref={browserRef} url={browserUrl} onClose={() => setBrowserUrl(null)} onVideoFound={playBrowserVideo} /> : null}
     {selectedVideo && playerPrefsReady ? <PlayerModal key={playerComponentKey ?? selectedVideo.id} video={selectedVideo} resumeAt={isExternalVideo(selectedVideo) ? 0 : data.progress[selectedVideo.id] ?? 0} playlist={playerPlaylist} playerLoop={playerLoop} setPlayerLoop={setPlayerLoop} playerShuffle={playerShuffle} setPlayerShuffle={setPlayerShuffle} isInPictureInPicture={playerInPictureInPicture} onPiPSignal={reportPlayerPipSignal} portraitTopInset={portraitStatusInset} onClose={closePlayer} onSelect={selectPlayerVideo} onProgress={persistProgress} onPlaybackStarted={markPlayed} onTapDiagnostic={setLastPlayerTap} /> : null}
   </View>;
 }
