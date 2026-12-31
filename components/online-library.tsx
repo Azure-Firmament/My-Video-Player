@@ -1,10 +1,14 @@
 import { Ionicons } from "@expo/vector-icons";
-import { useImperativeHandle, useState, type ComponentProps, type Ref } from "react";
-import { Image, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { useImperativeHandle, useState, type ReactNode, type ComponentProps, type Ref } from "react";
+import { Alert, Image, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import { newEntryId, type OnlineEntry } from "@/lib/online-library";
-import { ACCENT, tint } from "@/lib/theme";
+import { ACCENT, ACCENT_SELECTED, tint } from "@/lib/theme";
+import { FolderShape } from "@/components/DestinationBrowser";
+import type { StyleProp, TextStyle, ViewStyle } from "react-native";
+
+export type FolderStyles = { card: StyleProp<ViewStyle>; icon: StyleProp<ViewStyle>; info: StyleProp<ViewStyle>; title: StyleProp<TextStyle>; metaRow: StyleProp<ViewStyle>; countLabel: StyleProp<TextStyle>; sizeChip: StyleProp<TextStyle>; path: StyleProp<TextStyle>; font?: StyleProp<TextStyle> };
 
 type IconName = ComponentProps<typeof Ionicons>["name"];
 export type OnlineLibraryHandle = { handleBack: () => void };
@@ -22,10 +26,23 @@ function Button({ icon, label, onPress }: { icon: IconName; label: string; onPre
   return <Pressable accessibilityRole="button" accessibilityLabel={label} onPress={onPress} style={styles.button}><Ionicons name={icon} size={22} color="#EEEEEE" /></Pressable>;
 }
 
-function Row({ entry, count, onPress, onMenu }: { entry: OnlineEntry; count: number; onPress?: () => void; onMenu?: () => void }) {
+function Row({ entry, count, onPress, onMenu, onLongPress, selected, folderStyles, location = "Online Library", size = 0 }: { entry: OnlineEntry; count: number; onPress?: () => void; onMenu?: () => void; onLongPress?: () => void; selected?: boolean; folderStyles?: FolderStyles; location?: string; size?: number }): ReactNode {
   const folder = entry.kind === "folder";
+  const highlight = selected ? { backgroundColor: ACCENT_SELECTED } : null;
+  if (folder && folderStyles) {
+    return (
+      <Pressable onPress={onPress} onLongPress={onLongPress} style={[folderStyles.card, highlight]}>
+        <View style={folderStyles.icon}><FolderShape /></View>
+        <View style={folderStyles.info}>
+          <Text numberOfLines={1} style={[folderStyles.title, folderStyles.font]}>{entry.name}</Text>
+          <View style={folderStyles.metaRow}><Text style={[folderStyles.countLabel, folderStyles.font]}>{count === 1 ? "1 item" : `${count} items`}</Text><Text style={[folderStyles.sizeChip, folderStyles.font]}>{size ? megabytes(size) : "0 MB"}</Text></View>
+          <Text numberOfLines={1} style={[folderStyles.path, folderStyles.font]}>{location}</Text>
+        </View>
+      </Pressable>
+    );
+  }
   return (
-    <Pressable onPress={onPress} style={styles.row}>
+    <Pressable onPress={onPress} onLongPress={onLongPress} style={[styles.row, highlight]}>
       {folder ? <Ionicons name="folder" size={62} color="#3D4550" style={styles.folderIcon} /> : (
         <View style={styles.thumbnail}>
           {entry.thumbnail ? <Image source={{ uri: entry.thumbnail }} style={StyleSheet.absoluteFill} /> : <Ionicons name="film-outline" size={26} color="#777777" />}
@@ -88,13 +105,24 @@ export function OnlinePicker({ title, actionLabel, entries, onChange, onPick, on
   );
 }
 
-export function OnlineLibraryScreen({ ref, entries, onChange, onClose, onAddLink, onSettings, onDownloads, onPlay, onOpenPage }: { ref?: Ref<OnlineLibraryHandle>; entries: OnlineEntry[]; onChange: Change; onClose: () => void; onAddLink: () => void; onSettings: () => void; onDownloads: () => void; onPlay: (entry: OnlineEntry) => void; onOpenPage: (url: string) => void }) {
+export function OnlineLibraryScreen({ ref, entries, onChange, onClose, onAddLink, onSettings, onDownloads, onDownload, folderStyles, onPlay, onOpenPage }: { ref?: Ref<OnlineLibraryHandle>; entries: OnlineEntry[]; onChange: Change; onClose: () => void; onAddLink: () => void; onSettings: () => void; onDownloads: () => void; onDownload: (entry: OnlineEntry) => void; folderStyles: FolderStyles; onPlay: (entry: OnlineEntry) => void; onOpenPage: (url: string) => void }) {
   const [path, setPath] = useState<string[]>([]);
   const [menu, setMenu] = useState<OnlineEntry | null>(null);
   const [renaming, setRenaming] = useState<OnlineEntry | null>(null);
   const [transfer, setTransfer] = useState<{ entry: OnlineEntry; copy: boolean } | null>(null);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [more, setMore] = useState(false);
+  const toggle = (id: string) => setSelected((current) => (current.includes(id) ? current.filter((item) => item !== id) : [...current, id]));
+  const withContents = (id: string): string[] => [id, ...entries.filter((entry) => entry.parentId === id).flatMap((entry) => withContents(entry.id))];
+  const remove = () => {
+    setMore(false);
+    Alert.alert("Delete from Online Library?", "Selected folders are deleted with everything inside them. Downloaded files are kept.", [
+      { text: "Cancel", style: "cancel" },
+      { text: "Delete", style: "destructive", onPress: () => { const gone = new Set(selected.flatMap(withContents)); onChange((all) => all.filter((entry) => !gone.has(entry.id))); setSelected([]); } },
+    ]);
+  };
   const parentId = path[path.length - 1] ?? null;
-  const goBack = () => (path.length ? setPath(path.slice(0, -1)) : onClose());
+  const goBack = () => (selected.length ? setSelected([]) : path.length ? setPath(path.slice(0, -1)) : onClose());
   useImperativeHandle(ref, () => ({ handleBack: goBack }));
   const items = childrenOf(entries, parentId);
   const options: [IconName, string, (entry: OnlineEntry) => void][] = [
@@ -102,19 +130,30 @@ export function OnlineLibraryScreen({ ref, entries, onChange, onClose, onAddLink
     ["arrow-forward-outline", "Move", (entry) => setTransfer({ entry, copy: false })],
     ["copy-outline", "Copy", (entry) => setTransfer({ entry, copy: true })],
     ["globe-outline", "Open link in browser", (entry) => onOpenPage(entry.pageUrl ?? entry.url ?? "")],
-    ["download-outline", "Download", onDownloads],
+    ["download-outline", "Download", onDownload],
   ];
   return (
     <SafeAreaView style={styles.screen}>
-      <View style={styles.header}>
+      {selected.length ? (
+        <View style={styles.header}>
+          <Button icon="close" label="Clear selection" onPress={() => setSelected([])} />
+          <Text style={styles.title}>{selected.length} selected</Text>
+          <Button icon="ellipsis-vertical" label="More" onPress={() => setMore(true)} />
+        </View>
+      ) : <View style={styles.header}>
         <Button icon="arrow-back" label="Back" onPress={goBack} />
         <Text numberOfLines={1} style={styles.title}>{entries.find((entry) => entry.id === parentId)?.name ?? "Online Library"}</Text>
         <Button icon="download-outline" label="Downloads" onPress={onDownloads} />
         <Button icon="add" label="Add link" onPress={onAddLink} />
         <Button icon="settings-outline" label="Settings" onPress={onSettings} />
-      </View>
+      </View>}
+      {more ? (
+        <Modal transparent animationType="fade" onRequestClose={() => setMore(false)} statusBarTranslucent>
+          <Pressable style={styles.shade} onPress={() => setMore(false)}><View style={styles.card}><Pressable style={styles.option} onPress={remove}><Ionicons name="trash-outline" size={20} color="#EEEEEE" /><Text style={styles.name}>Delete</Text></Pressable></View></Pressable>
+        </Modal>
+      ) : null}
       <ScrollView>
-        {items.map((entry) => <Row key={entry.id} entry={entry} count={childrenOf(entries, entry.id).length} onPress={() => (entry.kind === "folder" ? setPath([...path, entry.id]) : onPlay(entry))} onMenu={entry.kind === "video" ? () => setMenu(entry) : undefined} />)}
+        {items.map((entry) => <Row key={entry.id} entry={entry} count={childrenOf(entries, entry.id).length} folderStyles={folderStyles} location={["Online Library", ...path.map((id) => entries.find((item) => item.id === id)?.name ?? "")].join("/")} size={withContents(entry.id).reduce((total, id) => total + (entries.find((item) => item.id === id)?.size ?? 0), 0)} selected={selected.includes(entry.id)} onLongPress={() => toggle(entry.id)} onPress={() => (selected.length ? toggle(entry.id) : entry.kind === "folder" ? setPath([...path, entry.id]) : onPlay(entry))} onMenu={entry.kind === "video" && !selected.length ? () => setMenu(entry) : undefined} />)}
         {items.length ? null : <Text style={styles.empty}>Nothing saved here yet. Play a link, then tap the save button.</Text>}
       </ScrollView>
       {menu ? (

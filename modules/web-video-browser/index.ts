@@ -19,3 +19,10 @@ export const WebVideoBrowserView: ComponentType<WebVideoBrowserProps> = requireN
 
 export const videoThumbnail = (url: string, headers: Record<string, string>): Promise<string> =>
   requireNativeModule<{ thumbnail: (url: string, headers: Record<string, string>) => Promise<string> }>("WebVideoBrowser").thumbnail(url, headers);
+
+type Downloader = {
+  startDownload: (id: string, url: string, headers: Record<string, string>, path: string) => void;
+  downloadState: (id: string) => { status: "progress" | "done" | "failed"; received: number; total: number };
+  cancelDownload: (id: string) => void;
+};
+export const downloader = () => requireNativeModule<Downloader>("WebVideoBrowser");

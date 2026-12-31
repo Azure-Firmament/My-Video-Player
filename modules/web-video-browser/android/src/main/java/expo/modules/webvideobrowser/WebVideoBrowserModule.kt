@@ -34,6 +34,12 @@ class WebVideoBrowserModule : Module() {
       result
     }
 
+    Function("startDownload") { id: String, url: String, headers: Map<String, String>, path: String ->
+      Downloads.start(id, url, headers, path)
+    }
+    Function("downloadState") { id: String -> Downloads.state(id) }
+    Function("cancelDownload") { id: String -> Downloads.cancel(id) }
+
     View(WebVideoBrowserView::class) {
       Events("onVideoFound", "onPageState")
 
