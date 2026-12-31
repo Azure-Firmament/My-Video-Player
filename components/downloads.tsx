@@ -6,7 +6,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 
 import { newEntryId, type OnlineEntry } from "@/lib/online-library";
 import { ACCENT, tint } from "@/lib/theme";
-import { listDirectory } from "@/modules/all-files-access";
+import { readAllFilesDirectory } from "@/modules/all-files-access";
 import { downloader, videoThumbnail } from "@/modules/web-video-browser";
 
 export type Download = { id: string; name: string; path: string; status: "progress" | "done" | "failed"; received: number; total: number; thumbnail?: string };
@@ -85,7 +85,7 @@ function LocationPicker({ initial, onPick, onCancel }: { initial: string; onPick
   const [folders, setFolders] = useState<{ name: string; path: string }[]>([]);
   useEffect(() => {
     let live = true;
-    listDirectory(path, []).then((entries) => { if (live) setFolders(entries.filter((entry) => entry.isDirectory)); }).catch(() => { if (live) setFolders([]); });
+    readAllFilesDirectory(path, []).then((entries) => { if (live) setFolders(entries.filter((entry) => entry.isDirectory)); }).catch(() => { if (live) setFolders([]); });
     return () => { live = false; };
   }, [path]);
   const up = () => (path === ROOT ? onCancel() : setPath(path.slice(0, path.lastIndexOf("/"))));

@@ -154,7 +154,7 @@ async function inspectStreamLink(link: string): Promise<{ direct: boolean; conte
     clearTimeout(timer);
   }
 }
-const playerPrefs: { loop: number; shuffle: boolean; speed: number; fit: ZoomMode } = { loop: 0, shuffle: false, speed: 1, fit: "fit" };
+const playerPrefs: { loop: number; shuffle: boolean; speed: number; fit: ZoomMode; brightness: number | null } = { loop: 0, shuffle: false, speed: 1, fit: "fit", brightness: null };
 function savePlayerPrefs(patch: Partial<typeof playerPrefs>) {
   Object.assign(playerPrefs, patch);
   void AsyncStorage.setItem(PLAYER_PREFS_KEY, JSON.stringify(playerPrefs)).catch(() => {});
@@ -168,6 +168,7 @@ async function loadPlayerPrefs() {
     if (typeof saved.shuffle === "boolean") playerPrefs.shuffle = saved.shuffle;
     if (typeof saved.speed === "number" && saved.speed >= 0.1 && saved.speed <= 8) playerPrefs.speed = saved.speed;
     if (["fit", "stretch", "crop", "native"].includes(saved.fit)) playerPrefs.fit = saved.fit;
+    if (typeof saved.brightness === "number" && saved.brightness >= 0.05 && saved.brightness <= 1) playerPrefs.brightness = saved.brightness;
   } catch {}
 }
 
@@ -1342,8 +1343,15 @@ function PlayerModal({
     return () => { clearTimeout(initialPlaybackSync); statusSubscription.remove(); playingSubscription.remove(); };
   }, [externalVideo, onPlaybackStarted, player, quickSpeedController, video]);
   useEffect(() => {
-    void Brightness.getBrightnessAsync().then((value) => { originalBrightness.current = value; }).catch(() => {});
-    return () => { void Brightness.setBrightnessAsync(originalBrightness.current).catch(() => {}); if (unlockTimer.current) clearTimeout(unlockTimer.current); };
+    // The player keeps its own brightness; leaving it hands control back to the system.
+    const saved = playerPrefs.brightness;
+    if (saved !== null) {
+      originalBrightness.current = saved;
+      void Brightness.setBrightnessAsync(saved).catch(() => {});
+    } else {
+      void Brightness.getBrightnessAsync().then((value) => { originalBrightness.current = value; }).catch(() => {});
+    }
+    return () => { void Brightness.restoreSystemBrightnessAsync().catch(() => {}); if (unlockTimer.current) clearTimeout(unlockTimer.current); };
   }, [video.id, video.width, video.height]);
   useEffect(() => {
     const orientationVideo = video;
@@ -1690,6 +1698,7 @@ function PlayerModal({
       setSeekReadout(null);
       const value = Math.max(0.05, Math.min(1, start.brightness - dy / viewportHeight));
       void Brightness.setBrightnessAsync(value).catch(() => {});
+      savePlayerPrefs({ brightness: value });
       setLevelIndicator({ kind: "brightness", level: value });
       setGestureHint("");
     } else if (start.mode === "volume") {
@@ -4183,7 +4192,7 @@ export default function HomeScreen() {
     </SafeAreaView> : null}
     {onlineOpen && onlineEntries ? <OnlineLibraryScreen ref={onlineRef} entries={onlineEntries} onChange={changeOnline} onClose={() => setOnlineOpen(false)} onPlay={playSaved} onOpenPage={setBrowserUrl} onAddLink={() => { setStreamUrl(""); setStreamError(""); setStreamOpen(true); }} onSettings={() => { setDraft(data.settings); setSettingsDiagnosticsExpanded(false); setShowSettings(true); }} onDownloads={() => setDownloadsOpen(true)} onDownload={(entry) => { if (entry.url) void downloads.start({ ...entry, url: entry.url }); }} folderStyles={{ ...folderListStyles, font: lexendLoaded ? videoListStyles.regularFont : null }} /> : null}
     {downloadsOpen && !selectedVideo ? <DownloadsScreen downloads={downloads} onClose={() => setDownloadsOpen(false)} onPlay={(item) => playStream(`file://${item.path.split("/").map(encodeURIComponent).join("/")}`, {}, item.name)} /> : null}
-    {pendingSave && onlineEntries ? <OnlinePicker title="Save" actionLabel="ADD HERE" entries={onlineEntries} onChange={changeOnline} onPick={storeSave} onCancel={() => setPendingSave(null)} /> : null}
+    {pendingSave && onlineEntries ? <OnlinePicker folderStyles={{ ...folderListStyles, font: lexendLoaded ? videoListStyles.regularFont : null }} title="Save" actionLabel="ADD HERE" entries={onlineEntries} onChange={changeOnline} onPick={storeSave} onCancel={() => setPendingSave(null)} /> : null}
     {browserUrl ? <WebVideoBrowserScreen ref={browserRef} url={browserUrl} onClose={() => setBrowserUrl(null)} onVideoFound={playBrowserVideo} /> : null}
     {selectedVideo && playerPrefsReady ? <PlayerModal key={playerComponentKey ?? selectedVideo.id} video={selectedVideo} resumeAt={isExternalVideo(selectedVideo) ? 0 : data.progress[selectedVideo.id] ?? 0} playlist={playerPlaylist} playerLoop={playerLoop} setPlayerLoop={setPlayerLoop} playerShuffle={playerShuffle} setPlayerShuffle={setPlayerShuffle} isInPictureInPicture={playerInPictureInPicture} onPiPSignal={reportPlayerPipSignal} portraitTopInset={portraitStatusInset} onClose={closePlayer} onSelect={selectPlayerVideo} onProgress={persistProgress} onPlaybackStarted={markPlayed} onTapDiagnostic={setLastPlayerTap} onSave={requestSave} onDownload={(video) => void downloads.start({ ...streamSources.get(video.id), name: video.filename, url: video.uri })} /> : null}
   </View>;

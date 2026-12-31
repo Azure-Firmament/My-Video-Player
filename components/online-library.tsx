@@ -4,7 +4,7 @@ import { Alert, Image, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import { newEntryId, type OnlineEntry } from "@/lib/online-library";
-import { ACCENT, ACCENT_SELECTED, tint } from "@/lib/theme";
+import { ACCENT, tint } from "@/lib/theme";
 import { FolderShape } from "@/components/DestinationBrowser";
 import type { StyleProp, TextStyle, ViewStyle } from "react-native";
 
@@ -26,23 +26,23 @@ function Button({ icon, label, onPress }: { icon: IconName; label: string; onPre
   return <Pressable accessibilityRole="button" accessibilityLabel={label} onPress={onPress} style={styles.button}><Ionicons name={icon} size={22} color="#EEEEEE" /></Pressable>;
 }
 
-function Row({ entry, count, onPress, onMenu, onLongPress, selected, folderStyles, location = "Online Library", size = 0 }: { entry: OnlineEntry; count: number; onPress?: () => void; onMenu?: () => void; onLongPress?: () => void; selected?: boolean; folderStyles?: FolderStyles; location?: string; size?: number }): ReactNode {
+function Row({ entry, count, onPress, onMenu, folderStyles, location = "Online Library", size = 0 }: { entry: OnlineEntry; count: number; onPress?: () => void; onMenu?: () => void; folderStyles?: FolderStyles; location?: string; size?: number }): ReactNode {
   const folder = entry.kind === "folder";
-  const highlight = selected ? { backgroundColor: ACCENT_SELECTED } : null;
   if (folder && folderStyles) {
     return (
-      <Pressable onPress={onPress} onLongPress={onLongPress} style={[folderStyles.card, highlight]}>
+      <Pressable onPress={onPress} style={[folderStyles.card, styles.folderInset]}>
         <View style={folderStyles.icon}><FolderShape /></View>
         <View style={folderStyles.info}>
           <Text numberOfLines={1} style={[folderStyles.title, folderStyles.font]}>{entry.name}</Text>
           <View style={folderStyles.metaRow}><Text style={[folderStyles.countLabel, folderStyles.font]}>{count === 1 ? "1 item" : `${count} items`}</Text><Text style={[folderStyles.sizeChip, folderStyles.font]}>{size ? megabytes(size) : "0 MB"}</Text></View>
           <Text numberOfLines={1} style={[folderStyles.path, folderStyles.font]}>{location}</Text>
         </View>
+        {onMenu ? <Button icon="ellipsis-vertical" label="Options" onPress={onMenu} /> : null}
       </Pressable>
     );
   }
   return (
-    <Pressable onPress={onPress} onLongPress={onLongPress} style={[styles.row, highlight]}>
+    <Pressable onPress={onPress} style={styles.row}>
       {folder ? <Ionicons name="folder" size={62} color="#3D4550" style={styles.folderIcon} /> : (
         <View style={styles.thumbnail}>
           {entry.thumbnail ? <Image source={{ uri: entry.thumbnail }} style={StyleSheet.absoluteFill} /> : <Ionicons name="film-outline" size={26} color="#777777" />}
@@ -77,7 +77,10 @@ function NameDialog({ title, initial, onCancel, onDone }: { title: string; initi
 const childrenOf = (entries: OnlineEntry[], parentId: string | null) =>
   entries.filter((entry) => entry.parentId === parentId).sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === "folder" ? -1 : 1));
 
-export function OnlinePicker({ title, actionLabel, entries, onChange, onPick, onCancel }: { title: string; actionLabel: string; entries: OnlineEntry[]; onChange: Change; onPick: (parentId: string | null) => void; onCancel: () => void }) {
+const sizeOf = (entries: OnlineEntry[], id: string): number =>
+  (entries.find((entry) => entry.id === id)?.size ?? 0) + entries.filter((entry) => entry.parentId === id).reduce((total, entry) => total + sizeOf(entries, entry.id), 0);
+
+export function OnlinePicker({ folderStyles, title, actionLabel, entries, onChange, onPick, onCancel }: { folderStyles: FolderStyles; title: string; actionLabel: string; entries: OnlineEntry[]; onChange: Change; onPick: (parentId: string | null) => void; onCancel: () => void }) {
   const [path, setPath] = useState<OnlineEntry[]>([]);
   const [creating, setCreating] = useState(false);
   const parentId = path.length ? path[path.length - 1].id : null;
@@ -93,7 +96,7 @@ export function OnlinePicker({ title, actionLabel, entries, onChange, onPick, on
         <View style={styles.strip}><Ionicons name="link" size={18} color="#BBBBBB" /><Text style={styles.detail}>1 item selected</Text></View>
         <Text style={styles.crumbs}>{path.map((_, index) => (index ? path[index - 1].name : "Online Library")).map((name) => `${name}  ›  `).join("")}<Text style={{ color: ACCENT }}>{path.length ? path[path.length - 1].name : "Online Library"}</Text></Text>
         <ScrollView style={{ flex: 1 }}>
-          {childrenOf(entries, parentId).map((entry) => <Row key={entry.id} entry={entry} count={childrenOf(entries, entry.id).length} onPress={entry.kind === "folder" ? () => setPath([...path, entry]) : undefined} />)}
+          {childrenOf(entries, parentId).map((entry) => <Row key={entry.id} entry={entry} folderStyles={folderStyles} location={["Online Library", ...path.map((folder) => folder.name)].join("/")} size={sizeOf(entries, entry.id)} count={childrenOf(entries, entry.id).length} onPress={entry.kind === "folder" ? () => setPath([...path, entry]) : undefined} />)}
         </ScrollView>
         <View style={styles.bottom}>
           <Pressable onPress={() => setCreating(true)} style={styles.create}><Ionicons name="folder-open-outline" size={22} color="#EEEEEE" /><Text style={styles.createText}>CREATE</Text></Pressable>
@@ -110,19 +113,15 @@ export function OnlineLibraryScreen({ ref, entries, onChange, onClose, onAddLink
   const [menu, setMenu] = useState<OnlineEntry | null>(null);
   const [renaming, setRenaming] = useState<OnlineEntry | null>(null);
   const [transfer, setTransfer] = useState<{ entry: OnlineEntry; copy: boolean } | null>(null);
-  const [selected, setSelected] = useState<string[]>([]);
-  const [more, setMore] = useState(false);
-  const toggle = (id: string) => setSelected((current) => (current.includes(id) ? current.filter((item) => item !== id) : [...current, id]));
   const withContents = (id: string): string[] => [id, ...entries.filter((entry) => entry.parentId === id).flatMap((entry) => withContents(entry.id))];
-  const remove = () => {
-    setMore(false);
-    Alert.alert("Delete from Online Library?", "Selected folders are deleted with everything inside them. Downloaded files are kept.", [
+  const remove = (target: OnlineEntry) => {
+    Alert.alert("Delete from Online Library?", target.kind === "folder" ? `"${target.name}" and everything inside it will be deleted. Downloaded files are kept.` : `"${target.name}" will be deleted. Downloaded files are kept.`, [
       { text: "Cancel", style: "cancel" },
-      { text: "Delete", style: "destructive", onPress: () => { const gone = new Set(selected.flatMap(withContents)); onChange((all) => all.filter((entry) => !gone.has(entry.id))); setSelected([]); } },
+      { text: "Delete", style: "destructive", onPress: () => { const gone = new Set(withContents(target.id)); onChange((all) => all.filter((entry) => !gone.has(entry.id))); } },
     ]);
   };
   const parentId = path[path.length - 1] ?? null;
-  const goBack = () => (selected.length ? setSelected([]) : path.length ? setPath(path.slice(0, -1)) : onClose());
+  const goBack = () => (path.length ? setPath(path.slice(0, -1)) : onClose());
   useImperativeHandle(ref, () => ({ handleBack: goBack }));
   const items = childrenOf(entries, parentId);
   const options: [IconName, string, (entry: OnlineEntry) => void][] = [
@@ -131,40 +130,30 @@ export function OnlineLibraryScreen({ ref, entries, onChange, onClose, onAddLink
     ["copy-outline", "Copy", (entry) => setTransfer({ entry, copy: true })],
     ["globe-outline", "Open link in browser", (entry) => onOpenPage(entry.pageUrl ?? entry.url ?? "")],
     ["download-outline", "Download", onDownload],
+    ["trash-outline", "Delete", remove],
   ];
   return (
     <SafeAreaView style={styles.screen}>
-      {selected.length ? (
-        <View style={styles.header}>
-          <Button icon="close" label="Clear selection" onPress={() => setSelected([])} />
-          <Text style={styles.title}>{selected.length} selected</Text>
-          <Button icon="ellipsis-vertical" label="More" onPress={() => setMore(true)} />
-        </View>
-      ) : <View style={styles.header}>
+      <View style={styles.header}>
         <Button icon="arrow-back" label="Back" onPress={goBack} />
         <Text numberOfLines={1} style={styles.title}>{entries.find((entry) => entry.id === parentId)?.name ?? "Online Library"}</Text>
         <Button icon="download-outline" label="Downloads" onPress={onDownloads} />
         <Button icon="add" label="Add link" onPress={onAddLink} />
         <Button icon="settings-outline" label="Settings" onPress={onSettings} />
-      </View>}
-      {more ? (
-        <Modal transparent animationType="fade" onRequestClose={() => setMore(false)} statusBarTranslucent>
-          <Pressable style={styles.shade} onPress={() => setMore(false)}><View style={styles.card}><Pressable style={styles.option} onPress={remove}><Ionicons name="trash-outline" size={20} color="#EEEEEE" /><Text style={styles.name}>Delete</Text></Pressable></View></Pressable>
-        </Modal>
-      ) : null}
+      </View>
       <ScrollView>
-        {items.map((entry) => <Row key={entry.id} entry={entry} count={childrenOf(entries, entry.id).length} folderStyles={folderStyles} location={["Online Library", ...path.map((id) => entries.find((item) => item.id === id)?.name ?? "")].join("/")} size={withContents(entry.id).reduce((total, id) => total + (entries.find((item) => item.id === id)?.size ?? 0), 0)} selected={selected.includes(entry.id)} onLongPress={() => toggle(entry.id)} onPress={() => (selected.length ? toggle(entry.id) : entry.kind === "folder" ? setPath([...path, entry.id]) : onPlay(entry))} onMenu={entry.kind === "video" && !selected.length ? () => setMenu(entry) : undefined} />)}
+        {items.map((entry) => <Row key={entry.id} entry={entry} count={childrenOf(entries, entry.id).length} folderStyles={folderStyles} location={["Online Library", ...path.map((id) => entries.find((item) => item.id === id)?.name ?? "")].join("/")} size={sizeOf(entries, entry.id)} onPress={() => (entry.kind === "folder" ? setPath([...path, entry.id]) : onPlay(entry))} onMenu={() => setMenu(entry)} />)}
         {items.length ? null : <Text style={styles.empty}>Nothing saved here yet. Play a link, then tap the save button.</Text>}
       </ScrollView>
       {menu ? (
         <Modal transparent animationType="fade" onRequestClose={() => setMenu(null)} statusBarTranslucent>
           <Pressable style={styles.shade} onPress={() => setMenu(null)}><View style={styles.card}>
-            {options.map(([icon, label, run]) => <Pressable key={label} style={styles.option} onPress={() => { setMenu(null); run(menu); }}><Ionicons name={icon} size={20} color="#EEEEEE" /><Text style={styles.name}>{label}</Text></Pressable>)}
+            {options.filter(([, label]) => menu.kind === "video" || label === "Delete").map(([icon, label, run]) => <Pressable key={label} style={styles.option} onPress={() => { setMenu(null); run(menu); }}><Ionicons name={icon} size={20} color="#EEEEEE" /><Text style={styles.name}>{label}</Text></Pressable>)}
           </View></Pressable>
         </Modal>
       ) : null}
       {renaming ? <NameDialog title="Rename" initial={renaming.name} onCancel={() => setRenaming(null)} onDone={(name) => { onChange((all) => all.map((entry) => (entry.id === renaming.id ? { ...entry, name } : entry))); setRenaming(null); }} /> : null}
-      {transfer ? <OnlinePicker title={transfer.copy ? "Copy" : "Move"} actionLabel={transfer.copy ? "COPY HERE" : "MOVE HERE"} entries={entries} onChange={onChange} onCancel={() => setTransfer(null)} onPick={(target) => { onChange((all) => (transfer.copy ? [...all, { ...transfer.entry, id: newEntryId(), parentId: target }] : all.map((entry) => (entry.id === transfer.entry.id ? { ...entry, parentId: target } : entry)))); setTransfer(null); }} /> : null}
+      {transfer ? <OnlinePicker folderStyles={folderStyles} title={transfer.copy ? "Copy" : "Move"} actionLabel={transfer.copy ? "COPY HERE" : "MOVE HERE"} entries={entries} onChange={onChange} onCancel={() => setTransfer(null)} onPick={(target) => { onChange((all) => (transfer.copy ? [...all, { ...transfer.entry, id: newEntryId(), parentId: target }] : all.map((entry) => (entry.id === transfer.entry.id ? { ...entry, parentId: target } : entry)))); setTransfer(null); }} /> : null}
     </SafeAreaView>
   );
 }
@@ -178,6 +167,7 @@ const styles = StyleSheet.create({
   strip: { flexDirection: "row", alignItems: "center", gap: 8, padding: 12, backgroundColor: tint("#1C1C1E") },
   crumbs: { color: "#8D8D93", fontSize: 13, padding: 12 },
   row: { flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 14, paddingVertical: 8 },
+  folderInset: { paddingHorizontal: 16 },
   folderIcon: { width: 112, textAlign: "center" },
   thumbnail: { width: 112, height: 66, borderRadius: 8, overflow: "hidden", alignItems: "center", justifyContent: "center", backgroundColor: tint("#1C1C1E") },
   duration: { position: "absolute", right: 4, bottom: 4, color: "#FFFFFF", fontSize: 10, backgroundColor: "#000000BB", paddingHorizontal: 4, borderRadius: 3 },
