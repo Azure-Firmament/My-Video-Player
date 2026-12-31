@@ -35,12 +35,21 @@ object Streams {
     return connection
   }
 
+  // A long stream is thousands of requests, so one dropped connection must not end the download.
   fun bytes(segment: Segment, headers: Map<String, String>): ByteArray {
-    val connection = open(segment.url, headers, segment.start, segment.length)
-    try {
-      return connection.inputStream.use { it.readBytes() }
-    } finally {
-      connection.disconnect()
+    var attempt = 0
+    while (true) {
+      try {
+        val connection = open(segment.url, headers, segment.start, segment.length)
+        try {
+          return connection.inputStream.use { it.readBytes() }
+        } finally {
+          connection.disconnect()
+        }
+      } catch (error: Exception) {
+        if (++attempt >= 6) throw error
+        Thread.sleep(2000L * attempt)
+      }
     }
   }
 
@@ -129,8 +138,7 @@ object Streams {
     }
     val video = media(videoUrl, videoText)
     val audio = audioUrl?.let { media(it, String(bytes(Segment(it), headers))).segments }
-    val extension = if (audio != null || video.fragmented) "mp4" else "ts"
-    return Plan(video.segments, audio, (bandwidth / 8.0 * video.seconds).toLong(), extension)
+    return Plan(video.segments, audio, (bandwidth / 8.0 * video.seconds).toLong(), "mp4")
   }
 
   private fun Element.children(name: String): List<Element> =
@@ -209,32 +217,33 @@ object Streams {
     return Plan(video, audio, size, "mp4")
   }
 
-  // Joins separate picture and sound files into one MP4 without re-encoding.
-  fun combine(video: File, audio: File, output: File) {
+  // Writes an MP4, which can be seeked properly, without re-encoding.
+  fun combine(sources: List<Pair<File, String>>, output: File) {
     val muxer = MediaMuxer(output.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
     val extractors = mutableListOf<MediaExtractor>()
     try {
-      val tracks = listOf(video to "video/", audio to "audio/").map { (file, kind) ->
+      val tracks = sources.mapNotNull { (file, kind) ->
         val extractor = MediaExtractor()
         extractors.add(extractor)
         extractor.setDataSource(file.path)
-        val index = (0 until extractor.trackCount).first { extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)!!.startsWith(kind) }
-        extractor.selectTrack(index)
-        extractor to muxer.addTrack(extractor.getTrackFormat(index))
+        val index = (0 until extractor.trackCount).firstOrNull { extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)!!.startsWith(kind) }
+        index?.let {
+          extractor.selectTrack(it)
+          extractor to muxer.addTrack(extractor.getTrackFormat(it))
+        }
       }
       val origin = tracks.minOf { it.first.sampleTime }
       muxer.start()
       val buffer = ByteBuffer.allocate(8 * 1024 * 1024)
       val info = MediaCodec.BufferInfo()
-      for ((extractor, track) in tracks) {
-        while (true) {
-          val count = extractor.readSampleData(buffer, 0)
-          if (count < 0) break
-          val flags = if (extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-          info.set(0, count, maxOf(0L, extractor.sampleTime - origin), flags)
-          muxer.writeSampleData(track, buffer, info)
-          extractor.advance()
-        }
+      while (true) {
+        val (extractor, track) = tracks.filter { it.first.sampleTime >= 0 }.minByOrNull { it.first.sampleTime } ?: break
+        val count = extractor.readSampleData(buffer, 0)
+        if (count < 0) break
+        val flags = if (extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+        info.set(0, count, maxOf(0L, extractor.sampleTime - origin), flags)
+        muxer.writeSampleData(track, buffer, info)
+        extractor.advance()
       }
       muxer.stop()
     } finally {

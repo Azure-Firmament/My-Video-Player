@@ -23,7 +23,8 @@ export const videoThumbnail = (url: string, headers: Record<string, string>): Pr
 type Downloader = {
   startDownload: (id: string, url: string, headers: Record<string, string>, path: string, stream: boolean) => void;
   planStream: (url: string, headers: Record<string, string>) => Promise<{ size: number; extension: string; error: string }>;
-  downloadState: (id: string) => { status: "progress" | "done" | "failed"; received: number; total: number };
+  downloadState: (id: string) => { status: "progress" | "done" | "failed"; error: string; received: number; total: number };
   cancelDownload: (id: string) => void;
+  storageRoot: () => string;
 };
 export const downloader = () => requireNativeModule<Downloader>("WebVideoBrowser");

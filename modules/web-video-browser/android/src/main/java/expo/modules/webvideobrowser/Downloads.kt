@@ -1,6 +1,10 @@
 package expo.modules.webvideobrowser
 
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
@@ -12,6 +16,7 @@ object Downloads {
     @Volatile var received = 0L
     @Volatile var total = 0L
     @Volatile var status = "progress"
+    @Volatile var error = ""
     @Volatile var cancelled = false
   }
 
@@ -51,39 +56,67 @@ object Downloads {
             }
           }
           val audio = plan.audio
-          if (audio == null) {
-            save(plan.video, part)
-          } else {
-            save(plan.video, pictures)
-            save(audio, sound)
-            if (!job.cancelled) Streams.combine(pictures, sound, part)
+          save(plan.video, pictures)
+          if (audio != null) save(audio, sound)
+          if (!job.cancelled) {
+            try {
+              Streams.combine(listOf(pictures to "video/", (if (audio != null) sound else pictures) to "audio/"), part)
+            } catch (error: Exception) {
+              // If Android cannot convert a single-file stream, the original data is still playable.
+              if (audio != null) throw IllegalStateException("Picture and sound could not be joined.")
+              part.delete()
+              pictures.renameTo(part)
+            }
           }
           if (job.cancelled) throw IllegalStateException("Cancelled")
           job.received = part.length()
           job.total = job.received
         } else {
-          val connection = Streams.open(url, headers)
-          try {
-            job.total = connection.contentLengthLong
-            connection.inputStream.use { input ->
-              part.outputStream().use { output ->
-                val buffer = ByteArray(65536)
-                while (!job.cancelled) {
-                  val read = input.read(buffer)
-                  if (read < 0) break
-                  output.write(buffer, 0, read)
-                  job.received += read
+          // A dropped connection carries on from the last byte received.
+          var failures = 0
+          while (!job.cancelled) {
+            val before = job.received
+            try {
+              val connection = URL(url).openConnection() as HttpURLConnection
+              try {
+                headers.forEach { (name, value) -> connection.setRequestProperty(name, value) }
+                if (before > 0) connection.setRequestProperty("Range", "bytes=$before-")
+                connection.connectTimeout = 20000
+                connection.readTimeout = 30000
+                val code = connection.responseCode
+                if (code != 200 && code != 206) throw IOException("The server refused the download (HTTP $code).")
+                val resumed = code == 206
+                if (!resumed) job.received = 0
+                val length = connection.contentLengthLong
+                if (length > 0) job.total = length + job.received
+                connection.inputStream.use { input ->
+                  FileOutputStream(part, resumed).use { output ->
+                    val buffer = ByteArray(65536)
+                    while (!job.cancelled) {
+                      val read = input.read(buffer)
+                      if (read < 0) break
+                      output.write(buffer, 0, read)
+                      job.received += read
+                    }
+                  }
                 }
+              } finally {
+                connection.disconnect()
               }
+              if (job.total <= 0 || job.received >= job.total) break
+              throw IOException("The connection closed early.")
+            } catch (error: IOException) {
+              failures = if (job.received > before) 1 else failures + 1
+              if (failures >= 6) throw error
+              Thread.sleep(2000L * failures)
             }
-          } finally {
-            connection.disconnect()
           }
-          if (job.cancelled || (job.total > 0 && job.received != job.total)) throw IllegalStateException("Incomplete")
+          if (job.cancelled) throw IllegalStateException("Cancelled")
         }
         // An existing file is never overwritten.
         job.status = if (!File(path).exists() && part.renameTo(File(path))) "done" else "failed"
       } catch (error: Throwable) {
+        job.error = if ((part.parentFile?.usableSpace ?: 0L) < 100_000_000L) "Not enough free space, or no access to this folder." else error.message ?: error.javaClass.simpleName
         job.status = "failed"
       } finally {
         part.delete()
@@ -102,8 +135,8 @@ object Downloads {
   }
 
   fun state(id: String): Map<String, Any> {
-    val job = jobs[id] ?: return mapOf("status" to "failed", "received" to 0.0, "total" to 0.0)
-    return mapOf("status" to job.status, "received" to job.received.toDouble(), "total" to job.total.toDouble())
+    val job = jobs[id] ?: return mapOf("status" to "failed", "error" to "The app was closed.", "received" to 0.0, "total" to 0.0)
+    return mapOf("status" to job.status, "error" to job.error, "received" to job.received.toDouble(), "total" to job.total.toDouble())
   }
 
   fun cancel(id: String) {

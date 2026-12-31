@@ -9,8 +9,8 @@ import { ACCENT, tint } from "@/lib/theme";
 import { readAllFilesDirectory } from "@/modules/all-files-access";
 import { downloader, videoThumbnail } from "@/modules/web-video-browser";
 
-export type Download = { id: string; name: string; path: string; status: "progress" | "done" | "failed"; received: number; total: number; thumbnail?: string };
-const ROOT = "/storage/emulated/0";
+export type Download = { id: string; name: string; path: string; status: "progress" | "done" | "failed"; received: number; total: number; thumbnail?: string; error?: string };
+const ROOT = downloader().storageRoot();
 const KEY = "downloads.v1";
 const FOLDER_KEY = "downloads.location";
 const megabytes = (size: number) => `${(size / 1048576).toFixed(1)} MB`;
@@ -37,7 +37,7 @@ export function useDownloads() {
       setItems((current) => current.map((item) => {
         if (item.status !== "progress") return item;
         const state = downloader().downloadState(item.id);
-        return { ...item, status: state.status, received: state.received, total: state.total > 0 ? state.total : item.total };
+        return { ...item, status: state.status, error: state.error, received: state.received, total: state.total > 0 ? state.total : item.total };
       }));
     }, 700);
     return () => clearInterval(timer);
@@ -114,6 +114,7 @@ function LocationPicker({ initial, onPick, onCancel }: { initial: string; onPick
         </View>
         <Text style={styles.detail}>{path.replace(ROOT, "Phone Storage")}</Text>
         <ScrollView style={{ flex: 1 }}>
+          {folders.length ? null : <Text style={[styles.detail, { textAlign: "center", margin: 40 }]}>No folders here, or storage access is not allowed.</Text>}
           {folders.map((entry) => <Pressable key={entry.path} onPress={() => setPath(entry.path)} style={styles.row}><Ionicons name="folder" size={36} color="#3D4550" /><Text style={styles.name}>{entry.name}</Text></Pressable>)}
         </ScrollView>
         <Pressable onPress={() => onPick(path)} style={styles.primary}><Text style={styles.primaryText}>USE THIS FOLDER</Text></Pressable>
@@ -144,7 +145,7 @@ export function DownloadsScreen({ downloads, onClose, onPlay }: { downloads: Ret
               <View style={styles.thumbnail}>{item.thumbnail ? <Image source={{ uri: item.thumbnail }} style={StyleSheet.absoluteFill} /> : <Ionicons name="film-outline" size={26} color="#777777" />}</View>
               <View style={{ flex: 1 }}>
                 <Text numberOfLines={2} style={styles.name}>{item.name}</Text>
-                <Text style={styles.detail}>{item.status === "failed" ? "Failed" : item.status === "done" ? megabytes(item.received || item.total) : `${megabytes(item.received)}${item.total ? ` of ${megabytes(item.total)}` : ""}`}</Text>
+                <Text style={styles.detail}>{item.status === "failed" ? `Failed${item.error ? `: ${item.error}` : ""}` : item.status === "done" ? megabytes(item.received || item.total) : `${megabytes(item.received)}${item.total ? ` of ${megabytes(item.total)}` : ""}`}</Text>
                 {item.status === "progress" && item.total ? <View style={styles.track}><View style={{ height: 3, width: `${Math.min(100, (item.received / item.total) * 100)}%`, backgroundColor: ACCENT }} /></View> : null}
               </View>
               {item.status !== "done" ? <Pressable accessibilityLabel="Cancel download" onPress={() => downloads.cancel(item.id)} style={styles.button}><Ionicons name="close" size={20} color="#EEEEEE" /></Pressable> : null}

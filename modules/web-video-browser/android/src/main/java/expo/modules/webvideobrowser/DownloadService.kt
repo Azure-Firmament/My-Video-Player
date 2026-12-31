@@ -10,10 +10,12 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 
 // Keeps the app running while downloads are in progress and shows how far they are.
 class DownloadService : Service() {
   private val handler = Handler(Looper.getMainLooper())
+  private var wakeLock: PowerManager.WakeLock? = null
   private val update = object : Runnable {
     override fun run() {
       if (Downloads.activeCount() == 0) {
@@ -36,6 +38,9 @@ class DownloadService : Service() {
       startForeground(ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
     } else {
       startForeground(ID, notification())
+    }
+    if (wakeLock == null) {
+      wakeLock = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "azure:downloads").apply { acquire(6 * 60 * 60 * 1000L) }
     }
     handler.removeCallbacks(update)
     handler.postDelayed(update, 1000)
@@ -62,6 +67,7 @@ class DownloadService : Service() {
 
   override fun onDestroy() {
     handler.removeCallbacks(update)
+    wakeLock?.let { if (it.isHeld) it.release() }
     super.onDestroy()
   }
 

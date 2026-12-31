@@ -3,6 +3,7 @@ package expo.modules.webvideobrowser
 import android.content.Intent
 import android.graphics.Bitmap
 import android.os.Build
+import android.os.Environment
 import android.media.MediaMetadataRetriever
 import java.io.File
 import java.util.UUID
@@ -57,6 +58,8 @@ class WebVideoBrowserModule : Module() {
       }
     }
     Function("downloadState") { id: String -> Downloads.state(id) }
+    // Differs between Android users, for example /storage/emulated/10 for a secondary user.
+    Function("storageRoot") { Environment.getExternalStorageDirectory().absolutePath }
     Function("cancelDownload") { id: String -> Downloads.cancel(id) }
 
     View(WebVideoBrowserView::class) {
