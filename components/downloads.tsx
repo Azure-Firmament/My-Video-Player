@@ -1,7 +1,7 @@
 import { Ionicons } from "@expo/vector-icons";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useEffect, useRef, useState } from "react";
-import { Alert, Image, Modal, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Alert, Image, Modal, PermissionsAndroid, Platform, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import { newEntryId, type OnlineEntry } from "@/lib/online-library";
@@ -45,25 +45,40 @@ export function useDownloads() {
 
   const start = async (video: Partial<OnlineEntry> & { name: string; url: string }) => {
     const { url, headers = {} } = video;
-    if (!/^https?:/.test(url) || video.contentType === "hls" || video.contentType === "dash" || /\.(m3u8|mpd)([?#]|$)/i.test(url)) {
-      Alert.alert("Download", "This video is a stream. Downloading streams is coming in a later build.");
-      return;
-    }
+    if (!/^https?:/.test(url)) return;
+    const stream = video.contentType === "hls" || video.contentType === "dash" || /\.(m3u8|mpd)([?#]|$)/i.test(url);
     let size = 0;
+    let extension = /\.(mp4|webm|mkv|mov|m4v|avi|ts|3gp|flv)([?#]|$)/i.exec(url)?.[1]?.toLowerCase() ?? "mp4";
     try {
-      const response = await fetch(url, { method: "HEAD", headers });
-      if (response.ok) size = Number(response.headers.get("content-length")) || 0;
-    } catch {}
-    Alert.alert("Download this video?", `${video.name}\nSize: ${size ? megabytes(size) : "unknown"}`, [
+      if (stream) {
+        const plan = await downloader().planStream(url, headers);
+        if (plan.error) {
+          Alert.alert("Download", plan.error);
+          return;
+        }
+        size = plan.size;
+        extension = plan.extension;
+      } else {
+        const response = await fetch(url, { method: "HEAD", headers });
+        if (response.ok) size = Number(response.headers.get("content-length")) || 0;
+      }
+    } catch {
+      if (stream) {
+        Alert.alert("Download", "The stream could not be read.");
+        return;
+      }
+    }
+    Alert.alert("Download this video?", `${video.name}\nSize: ${size ? `${stream ? "about " : ""}${megabytes(size)}` : "unknown"}`, [
       { text: "Cancel", style: "cancel" },
-      { text: "Confirm", onPress: () => {
+      { text: "Confirm", onPress: async () => {
+        // Android 13 and later ask before showing the progress notification; downloading works either way.
+        if (Platform.OS === "android" && Number(Platform.Version) >= 33) await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS).catch(() => {});
         const id = newEntryId();
-        const extension = /\.(mp4|webm|mkv|mov|m4v|avi|ts|3gp|flv)([?#]|$)/i.exec(url)?.[1]?.toLowerCase() ?? "mp4";
         const clean = video.name.replace(/\.(mp4|webm|mkv|mov|m4v)$/i, "").replace(/[\\/:*?"<>|]+/g, " ").trim().slice(0, 100) || "Video";
         const taken = (path: string) => items.some((item) => item.path === path);
         let path = `${folder}/${clean}.${extension}`;
         if (taken(path)) path = `${folder}/${clean} ${id.slice(-5)}.${extension}`;
-        downloader().startDownload(id, url, headers, path);
+        downloader().startDownload(id, url, headers, path, stream);
         setItems((current) => [...current, { id, name: clean, path, status: "progress", received: 0, total: size, thumbnail: video.thumbnail }]);
         if (!video.thumbnail) videoThumbnail(url, headers).then((thumbnail) => setItems((current) => current.map((item) => (item.id === id ? { ...item, thumbnail } : item)))).catch(() => {});
       } },
