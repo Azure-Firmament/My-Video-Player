@@ -3,6 +3,7 @@ package expo.modules.webvideobrowser
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
@@ -112,6 +113,16 @@ object Downloads {
             }
           }
           if (job.cancelled) throw IllegalStateException("Cancelled")
+          if (cannotSeek(part)) {
+            try {
+              Streams.combine(listOf(part to "video/", part to "audio/"), pictures)
+              part.delete()
+              pictures.renameTo(part)
+            } catch (error: Exception) {
+              // The original file is kept if Android cannot convert it.
+              pictures.delete()
+            }
+          }
         }
         // An existing file is never overwritten.
         job.status = if (!File(path).exists() && part.renameTo(File(path))) "done" else "failed"
@@ -124,6 +135,24 @@ object Downloads {
         sound.delete()
       }
     }.start()
+  }
+
+  // True for MPEG-TS and fragmented MP4, which the player often cannot skip through.
+  private fun cannotSeek(file: File): Boolean = RandomAccessFile(file, "r").use { input ->
+    if (input.length() < 8) return false
+    if (input.read() == 0x47) return true
+    var position = 0L
+    val type = ByteArray(4)
+    while (position + 8 <= input.length()) {
+      input.seek(position)
+      var size = input.readInt().toLong() and 0xffffffffL
+      input.readFully(type)
+      if (String(type) == "moof") return true
+      if (size == 1L) size = input.readLong()
+      if (size < 8) break
+      position += size
+    }
+    false
   }
 
   fun activeCount(): Int = jobs.values.count { it.status == "progress" && !it.cancelled }

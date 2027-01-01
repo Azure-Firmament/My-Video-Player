@@ -2024,16 +2024,8 @@ export default function HomeScreen() {
   }, []);
   const [data, setData] = useState<LocalLibraryData>(defaultLocalData);
   const [loaded, setLoaded] = useState(false);
-  const [allVideos, setVideos] = useState<PlayerVideo[]>([]);
+  const [videos, setVideos] = useState<PlayerVideo[]>([]);
   const downloads = useDownloads();
-  // Downloaded files are listed only under Downloads; copies kept elsewhere appear as usual.
-  const downloadedPaths = downloads.items.map((item) => item.path).join("\n");
-  const videos = useMemo(() => {
-    if (!downloadedPaths) return allVideos;
-    const hidden = new Set(downloadedPaths.split("\n"));
-    const plain = (value: string) => { try { return decodeURIComponent(value.replace(/^file:\/\//, "")); } catch { return value; } };
-    return allVideos.filter((video) => !hidden.has(plain(video.id)) && !hidden.has(plain(video.uri)));
-  }, [allVideos, downloadedPaths]);
   const [metadataByVideoId, setMetadataByVideoId] = useState<Record<string, VideoMetadata>>({});
   const metadataByVideoIdRef = useRef<Record<string, VideoMetadata>>({});
   const [folders, setFolders] = useState<VideoFolder[]>([]);
@@ -3033,6 +3025,13 @@ export default function HomeScreen() {
     }
     return true;
   }, [browsePath, folderMode]);
+  // Refresh the library when a download finishes, so that it appears like any other video.
+  const runningDownloads = useRef<string[]>([]);
+  useEffect(() => {
+    const finished = downloads.items.some((item) => item.status === "done" && runningDownloads.current.includes(item.id));
+    runningDownloads.current = downloads.items.filter((item) => item.status === "progress").map((item) => item.id);
+    if (finished) void scan(false);
+  }, [downloads.items, scan]);
   useEffect(() => {
     const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
       if (showRecycleBin) {
