@@ -3,6 +3,7 @@ package expo.modules.webvideobrowser
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
 import org.w3c.dom.Element
 import java.io.ByteArrayInputStream
@@ -14,7 +15,7 @@ import javax.xml.parsers.DocumentBuilderFactory
 import kotlin.math.ceil
 
 class Segment(val url: String, val start: Long = -1, val length: Long = -1, val key: String? = null, val iv: ByteArray? = null)
-class Plan(val video: List<Segment>, val audio: List<Segment>?, val size: Long, val extension: String)
+class Plan(val video: List<Segment>, val audio: List<Segment>?, val size: Long, val extension: String, val seconds: Double)
 
 private const val LIVE = "Live streams cannot be downloaded."
 private const val PROTECTED = "This video is copy-protected and cannot be downloaded."
@@ -138,7 +139,7 @@ object Streams {
     }
     val video = media(videoUrl, videoText)
     val audio = audioUrl?.let { media(it, String(bytes(Segment(it), headers))).segments }
-    return Plan(video.segments, audio, (bandwidth / 8.0 * video.seconds).toLong(), "mp4")
+    return Plan(video.segments, audio, (bandwidth / 8.0 * video.seconds).toLong(), "mp4", video.seconds)
   }
 
   private fun Element.children(name: String): List<Element> =
@@ -214,7 +215,22 @@ object Streams {
 
     val video = track("video", "avc") ?: throw IllegalStateException(UNSUPPORTED)
     val audio = track("audio", "mp4a")
-    return Plan(video, audio, size, "mp4")
+    return Plan(video, audio, size, "mp4", total)
+  }
+
+  // A converted file is only accepted if it is about as long and as large as what was downloaded.
+  fun isWhole(output: File, inputBytes: Long, seconds: Double): Boolean {
+    if (output.length() < inputBytes * 0.8) return false
+    val retriever = MediaMetadataRetriever()
+    return try {
+      retriever.setDataSource(output.path)
+      val length = (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L) / 1000.0
+      length >= seconds * 0.97
+    } catch (error: Exception) {
+      false
+    } finally {
+      retriever.release()
+    }
   }
 
   // Writes an MP4, which can be seeked properly, without re-encoding.

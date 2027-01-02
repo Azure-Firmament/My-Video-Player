@@ -59,13 +59,18 @@ object Downloads {
           save(plan.video, pictures)
           if (audio != null) save(audio, sound)
           if (!job.cancelled) {
-            try {
+            val inputBytes = pictures.length() + (if (audio != null) sound.length() else 0L)
+            val converted = try {
               Streams.combine(listOf(pictures to "video/", (if (audio != null) sound else pictures) to "audio/"), part)
+              Streams.isWhole(part, inputBytes, plan.seconds)
             } catch (error: Exception) {
-              // If Android cannot convert a single-file stream, the original data is still playable.
-              if (audio != null) throw IllegalStateException("Picture and sound could not be joined.")
+              false
+            }
+            if (!converted) {
+              if (audio != null) throw IllegalStateException("Joining picture and sound would have cut the video short.")
+              // The downloaded data is complete and playable, so it is kept unchanged.
               part.delete()
-              pictures.renameTo(part)
+              if (!pictures.renameTo(part)) throw IllegalStateException("The download could not be saved.")
             }
           }
           if (job.cancelled) throw IllegalStateException("Cancelled")

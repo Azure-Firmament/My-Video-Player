@@ -26,9 +26,10 @@ const bundleId =
 const timestamp = bundleId.split(".").pop()?.replace(/^t/, "") ?? "";
 const schemeFromBundleId = `manus${timestamp}`;
 
-// 1.0.41.48.06 gives version code 41480600.
-const appVersion = "1.0.41.48.14";
-const versionCode = appVersion.split(".").slice(2).reduce((code, part) => code * 100 + Number(part), 0) * 100;
+// 1.0.41.48.14 gives version code 41481400, and 1.0.41.48.14.01 gives 41481401.
+const appVersion = "1.0.41.48.14.01";
+const [major, minor, patch, fix = 0] = appVersion.split(".").slice(2).map(Number);
+const versionCode = major * 1000000 + minor * 10000 + patch * 100 + fix;
 
 const env = {
   // App branding - update these values directly (do not use env vars)
