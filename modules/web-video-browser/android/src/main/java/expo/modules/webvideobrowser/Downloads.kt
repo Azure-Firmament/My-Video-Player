@@ -87,6 +87,8 @@ object Downloads {
                 val code = connection.responseCode
                 if (code != 200 && code != 206) throw IOException("The server refused the download (HTTP $code).")
                 val resumed = code == 206
+                // Appending a part that starts anywhere else would damage the file.
+                if (resumed && connection.getHeaderField("Content-Range")?.startsWith("bytes $before-") != true) throw IllegalStateException("The server could not resume the download.")
                 if (!resumed) job.received = 0
                 val length = connection.contentLengthLong
                 if (length > 0) job.total = length + job.received
@@ -118,6 +120,7 @@ object Downloads {
               Streams.combine(listOf(part to "video/", part to "audio/"), pictures)
               part.delete()
               pictures.renameTo(part)
+              job.error = "converted"
             } catch (error: Exception) {
               // The original file is kept if Android cannot convert it.
               pictures.delete()
@@ -137,7 +140,7 @@ object Downloads {
     }.start()
   }
 
-  // True for MPEG-TS and fragmented MP4, which the player often cannot skip through.
+  // True for MPEG-TS and for fragmented MP4 without a seek index ("sidx"), which the player cannot skip through.
   private fun cannotSeek(file: File): Boolean = RandomAccessFile(file, "r").use { input ->
     if (input.length() < 8) return false
     if (input.read() == 0x47) return true
@@ -147,6 +150,7 @@ object Downloads {
       input.seek(position)
       var size = input.readInt().toLong() and 0xffffffffL
       input.readFully(type)
+      if (String(type) == "sidx") return false
       if (String(type) == "moof") return true
       if (size == 1L) size = input.readLong()
       if (size < 8) break

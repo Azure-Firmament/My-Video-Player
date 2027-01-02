@@ -145,7 +145,7 @@ export function DownloadsScreen({ downloads, onClose, onPlay }: { downloads: Ret
               <View style={styles.thumbnail}>{item.thumbnail ? <Image source={{ uri: item.thumbnail }} style={StyleSheet.absoluteFill} /> : <Ionicons name="film-outline" size={26} color="#777777" />}</View>
               <View style={{ flex: 1 }}>
                 <Text numberOfLines={2} style={styles.name}>{item.name}</Text>
-                <Text style={styles.detail}>{item.status === "failed" ? `Failed${item.error ? `: ${item.error}` : ""}` : item.status === "done" ? megabytes(item.received || item.total) : `${megabytes(item.received)}${item.total ? ` of ${megabytes(item.total)}` : ""}`}</Text>
+                <Text style={styles.detail}>{item.status === "failed" ? `Failed${item.error ? `: ${item.error}` : ""}` : item.status === "done" ? `${megabytes(item.received || item.total)}${item.error === "converted" ? " · converted" : " · original"}` : `${megabytes(item.received)}${item.total ? ` of ${megabytes(item.total)}` : ""}`}</Text>
                 {item.status === "progress" && item.total ? <View style={styles.track}><View style={{ height: 3, width: `${Math.min(100, (item.received / item.total) * 100)}%`, backgroundColor: ACCENT }} /></View> : null}
               </View>
               {item.status !== "done" ? <Pressable accessibilityLabel="Cancel download" onPress={() => downloads.cancel(item.id)} style={styles.button}><Ionicons name="close" size={20} color="#EEEEEE" /></Pressable> : null}
