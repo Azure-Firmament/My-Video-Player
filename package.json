@@ -1,6 +1,6 @@
 {
   "name": "app-template",
-  "version": "1.0.41.48.14.01",
+  "version": "1.0.41.48.14.02",
   "private": true,
   "main": "expo-router/entry",
   "scripts": {

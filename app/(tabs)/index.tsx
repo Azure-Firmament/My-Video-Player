@@ -43,10 +43,7 @@ import * as ScreenOrientation from "expo-screen-orientation";
 import * as VideoThumbnails from "expo-video-thumbnails";
 import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { ACCENT, ACCENT_SEEK, ACCENT_SELECTED, ACCENT_SOFT, accentAlpha, tint, DYNAMIC_COLOUR_ENABLED, DYNAMIC_COLOUR_SUPPORTED } from "@/lib/theme";
-import { OnlineLibraryScreen, OnlinePicker, type OnlineLibraryHandle } from "@/components/online-library";
-import { loadOnlineEntries, newEntryId, saveOnlineEntries, type OnlineEntry, type OnlineSource } from "@/lib/online-library";
-import { videoThumbnail } from "@/modules/web-video-browser";
-import { DownloadsScreen, useDownloads } from "@/components/downloads";
+import { DownloadsScreen, useDownloads, type VideoSource } from "@/components/downloads";
 import DynamicColour from "@/modules/dynamic-colour";
 import { WebVideoBrowserScreen, type WebVideoBrowserScreenHandle } from "@/components/web-video-browser-screen";
 import type { FoundVideo } from "@/modules/web-video-browser";
@@ -135,7 +132,7 @@ function streamContentType(uri: string): "hls" | "dash" | "progressive" {
   if (path.endsWith(".mpd")) return "dash";
   return "progressive";
 }
-type StreamSource = Omit<OnlineSource, "url">;
+type StreamSource = VideoSource;
 const streamSources = new Map<string, StreamSource>();
 // Returns "direct" for a video link; anything else is treated as a web page.
 async function inspectStreamLink(link: string): Promise<{ direct: boolean; contentType?: StreamSource["contentType"] }> {
@@ -1060,7 +1057,6 @@ function PlayerModal({
   resumeAt,
   onPlaybackStarted,
   onTapDiagnostic,
-  onSave,
   onDownload,
   onPiPSignal,
   portraitTopInset,
@@ -1078,7 +1074,6 @@ function PlayerModal({
   resumeAt: number;
   onPlaybackStarted: (video: PlayerVideo) => void;
   onTapDiagnostic: (value: PlayerTapDiagnostic) => void;
-  onSave: (video: PlayerVideo, duration: number) => void;
   onDownload: (video: PlayerVideo) => void;
   onPiPSignal: (source: PiPSignalSource, active: boolean) => void;
   portraitTopInset: number;
@@ -1924,7 +1919,6 @@ function PlayerModal({
               <IconButton name="arrow-back" label="Back" onPress={onClose} />
               <Text pointerEvents="none" numberOfLines={1} ellipsizeMode="tail" style={styles.playerTitle}>{displayName(video.filename)}</Text>
               {streaming && /^https?:/.test(video.uri) ? <IconButton name="download-outline" label="Download" onPress={() => onDownload(video)} /> : null}
-              {streaming && /^https?:/.test(video.uri) ? <IconButton name="save-outline" label="Save to Online Library" onPress={() => { player.pause(); onSave(video, duration); }} /> : null}
             </View>
             <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.topActions} contentContainerStyle={styles.topActionsContent}>
               {renderActionButton("ab", "A - B Repeat", <View style={styles.abActionGlyph}><Text style={[styles.abActionText, { fontSize: topActionTextSize, lineHeight: topActionTextSize }]}>A→</Text><Text style={[styles.abActionText, { fontSize: topActionTextSize, lineHeight: topActionTextSize }]}>←B</Text></View>, toggleAbPanel, pointA !== null || pointB !== null)}
@@ -2145,54 +2139,7 @@ export default function HomeScreen() {
   const [streamOpen, setStreamOpen] = useState(false);
   const [streamUrl, setStreamUrl] = useState("");
   const [streamError, setStreamError] = useState("");
-  const [onlineOpen, setOnlineOpen] = useState(false);
-  const [onlineEntries, setOnlineEntries] = useState<OnlineEntry[] | null>(null);
-  const [pendingSave, setPendingSave] = useState<OnlineEntry | null>(null);
-  const onlineRef = useRef<OnlineLibraryHandle>(null);
-  useEffect(() => {
-    // Stays unloaded after a read failure, so that saved links are never overwritten.
-    loadOnlineEntries().then(setOnlineEntries).catch(() => Alert.alert("Online Library", "Saved links could not be read."));
-  }, []);
-  const changeOnline = useCallback((update: (entries: OnlineEntry[]) => OnlineEntry[]) => {
-    setOnlineEntries((current) => {
-      if (!current) return current;
-      const next = update(current);
-      void saveOnlineEntries(next);
-      return next;
-    });
-  }, []);
-  const requestSave = (video: PlayerVideo, duration: number) => {
-    const source = streamSources.get(video.id);
-    setPendingSave({ ...source, id: newEntryId(), parentId: null, kind: "video", name: video.filename.replace(/\.(mp4|m3u8|mpd|webm|mkv|mov|m4v)$/i, ""), url: video.uri, duration });
-  };
-  const storeSave = (parentId: string | null) => {
-    const entry = pendingSave;
-    if (!entry?.url) return;
-    setPendingSave(null);
-    changeOnline((all) => [...all, { ...entry, parentId }]);
-    const url = entry.url;
-    const headers = entry.headers ?? {};
-    const details = (extra: Partial<OnlineEntry>) => changeOnline((all) => all.map((item) => (item.url === url ? { ...item, ...extra } : item)));
-    videoThumbnail(url, headers).then((thumbnail) => { if (thumbnail) details({ thumbnail }); }).catch(() => {});
-    // A playlist's own length is not the video's size, so only single files are measured.
-    if (!entry.contentType && !/\.(m3u8|mpd)([?#]|$)/i.test(url)) {
-      fetch(url, { method: "HEAD", headers }).then((response) => {
-        const size = Number(response.headers.get("content-length"));
-        if (response.ok && size > 0) details({ size });
-      }).catch(() => {});
-    }
-  };
-  const playSaved = (entry: OnlineEntry) => {
-    if (entry.url) playStream(entry.url, { headers: entry.headers, contentType: entry.contentType, pageUrl: entry.pageUrl }, entry.name);
-  };
   const [downloadsOpen, setDownloadsOpen] = useState(false);
-  const saving = !!pendingSave;
-  useEffect(() => {
-    if (!saving) return;
-    const previous = ScreenOrientation.getOrientationLockAsync();
-    void previous.then(() => ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP)).catch(() => {});
-    return () => { void previous.then((lock) => ScreenOrientation.lockAsync(lock)).catch(() => {}); };
-  }, [saving]);
   const [dynamicColour, setDynamicColour] = useState(DYNAMIC_COLOUR_ENABLED);
   const toggleDynamicColour = () => {
     const next = !dynamicColour;
@@ -3043,14 +2990,14 @@ export default function HomeScreen() {
         browserRef.current?.handleBack();
         return true;
       }
-      if (onlineOpen) {
-        onlineRef.current?.handleBack();
+      if (downloadsOpen) {
+        setDownloadsOpen(false);
         return true;
       }
       return goBackFolders();
     });
     return () => subscription.remove();
-  }, [browserUrl, onlineOpen, goBackFolders, recycleBinConfirm, showRecycleBin]);
+  }, [browserUrl, downloadsOpen, goBackFolders, recycleBinConfirm, showRecycleBin]);
 
   const sortDiagnostics = useMemo(() => {
     const items: { label: string; value: string }[] = folderMode
@@ -3896,7 +3843,7 @@ export default function HomeScreen() {
     <View style={styles.header}>
       {currentFolder !== null || (folderMode && browsePath) ? <IconButton name="arrow-back" label="Back" onPress={() => { if (!goBackFolders()) setCurrentFolder(null); }} /> : null}
       <View style={styles.titleWrap}><Text style={styles.screenTitle}>{screenTitle}</Text></View>
-      <IconButton name="link-outline" label="Online Library" onPress={() => setOnlineOpen(true)} /><IconButton name="options-outline" label="View options" onPress={openView} /><IconButton name="settings-outline" label="Settings" onPress={() => { setDraft(data.settings); setSettingsDiagnosticsExpanded(false); setShowSettings(true); }} />
+      <IconButton name="download-outline" label="Downloads" onPress={() => setDownloadsOpen(true)} /><IconButton name="options-outline" label="View options" onPress={openView} /><IconButton name="settings-outline" label="Settings" onPress={() => { setDraft(data.settings); setSettingsDiagnosticsExpanded(false); setShowSettings(true); }} />
     </View>
     {notice ? <View style={styles.notice}><Text style={styles.noticeText}>{notice}</Text><Pressable onPress={() => setNotice("")}><Ionicons name="close" size={16} color={C.secondary} /></Pressable></View> : null}
     {scanProgress ? <View style={styles.notice}><ActivityIndicator size="small" color={C.blue} /><Text numberOfLines={1} style={styles.noticeText}>Scanning {scanProgress.foldersScanned} folders · {scanProgress.currentPath}</Text></View> : null}
@@ -4189,11 +4136,9 @@ export default function HomeScreen() {
       {recycleBinBusy ? <View pointerEvents="none" style={styles.recycleBinBusyOverlay}><ActivityIndicator color={C.blue} /></View> : null}
       {recycleBinConfirm ? <View style={styles.recycleBinConfirmBackdrop}><Pressable style={StyleSheet.absoluteFill} onPress={() => setRecycleBinConfirm(null)} /><View style={styles.registryDialog}><Text style={styles.registryDialogTitle}>{recycleBinConfirm === "all" ? "Permanently delete everything in the recycle bin? This can't be undone." : `Delete ${recycleBinSelectedPaths.length} ${recycleBinSelectedPaths.length === 1 ? "video" : "videos"} permanently? This can't be undone.`}</Text><View style={styles.recycleBinConfirmActions}><Pressable onPress={() => setRecycleBinConfirm(null)}><Text style={styles.recycleBinCancel}>Cancel</Text></Pressable><Pressable onPress={() => { const targets = recycleBinConfirm === "all" ? data.recycleBin : data.recycleBin.filter((entry) => recycleBinSelectedPaths.includes(entry.binnedPath)); void deleteRecycleBinEntries(targets); }}><Text style={styles.recycleBinDelete}>DELETE</Text></Pressable></View></View></View> : null}
     </SafeAreaView> : null}
-    {onlineOpen && onlineEntries ? <OnlineLibraryScreen ref={onlineRef} entries={onlineEntries} onChange={changeOnline} onClose={() => setOnlineOpen(false)} onPlay={playSaved} onOpenPage={setBrowserUrl} onAddLink={() => { setStreamUrl(""); setStreamError(""); setStreamOpen(true); }} onSettings={() => { setDraft(data.settings); setSettingsDiagnosticsExpanded(false); setShowSettings(true); }} onDownloads={() => setDownloadsOpen(true)} onDownload={(entry) => { if (entry.url) void downloads.start({ ...entry, url: entry.url }); }} folderStyles={{ ...folderListStyles, font: lexendLoaded ? videoListStyles.regularFont : null }} /> : null}
-    {downloadsOpen && !selectedVideo ? <DownloadsScreen downloads={downloads} onClose={() => setDownloadsOpen(false)} onPlay={(item) => playStream(`file://${item.path.split("/").map(encodeURIComponent).join("/")}`, {}, item.name)} /> : null}
-    {pendingSave && onlineEntries ? <OnlinePicker folderStyles={{ ...folderListStyles, font: lexendLoaded ? videoListStyles.regularFont : null }} title="Save" actionLabel="ADD HERE" entries={onlineEntries} onChange={changeOnline} onPick={storeSave} onCancel={() => setPendingSave(null)} /> : null}
+    {downloadsOpen ? <DownloadsScreen downloads={downloads} onClose={() => setDownloadsOpen(false)} onOpenPage={setBrowserUrl} onAddLink={() => { setStreamUrl(""); setStreamError(""); setStreamOpen(true); }} onPlay={(item) => playStream(`file://${item.path.split("/").map(encodeURIComponent).join("/")}`, {}, item.name)} /> : null}
     {browserUrl ? <WebVideoBrowserScreen ref={browserRef} url={browserUrl} onClose={() => setBrowserUrl(null)} onVideoFound={playBrowserVideo} /> : null}
-    {selectedVideo && playerPrefsReady ? <PlayerModal key={playerComponentKey ?? selectedVideo.id} video={selectedVideo} resumeAt={isExternalVideo(selectedVideo) ? 0 : data.progress[selectedVideo.id] ?? 0} playlist={playerPlaylist} playerLoop={playerLoop} setPlayerLoop={setPlayerLoop} playerShuffle={playerShuffle} setPlayerShuffle={setPlayerShuffle} isInPictureInPicture={playerInPictureInPicture} onPiPSignal={reportPlayerPipSignal} portraitTopInset={portraitStatusInset} onClose={closePlayer} onSelect={selectPlayerVideo} onProgress={persistProgress} onPlaybackStarted={markPlayed} onTapDiagnostic={setLastPlayerTap} onSave={requestSave} onDownload={(video) => void downloads.start({ ...streamSources.get(video.id), name: video.filename, url: video.uri })} /> : null}
+    {selectedVideo && playerPrefsReady ? <PlayerModal key={playerComponentKey ?? selectedVideo.id} video={selectedVideo} resumeAt={isExternalVideo(selectedVideo) ? 0 : data.progress[selectedVideo.id] ?? 0} playlist={playerPlaylist} playerLoop={playerLoop} setPlayerLoop={setPlayerLoop} playerShuffle={playerShuffle} setPlayerShuffle={setPlayerShuffle} isInPictureInPicture={playerInPictureInPicture} onPiPSignal={reportPlayerPipSignal} portraitTopInset={portraitStatusInset} onClose={closePlayer} onSelect={selectPlayerVideo} onProgress={persistProgress} onPlaybackStarted={markPlayed} onTapDiagnostic={setLastPlayerTap} onDownload={(video) => void downloads.start({ ...streamSources.get(video.id), name: video.filename, url: video.uri })} /> : null}
   </View>;
 }
 

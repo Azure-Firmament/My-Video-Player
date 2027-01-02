@@ -19,7 +19,7 @@ class WebVideoBrowserModule : Module() {
       val retriever = MediaMetadataRetriever()
       var result = ""
       try {
-        retriever.setDataSource(url, headers)
+        if (url.startsWith("/")) retriever.setDataSource(url) else retriever.setDataSource(url, headers)
         val frame = retriever.getFrameAtTime(3_000_000L)
         val context = appContext.reactContext
         if (frame != null && context != null && frame.width > 0) {
@@ -57,10 +57,11 @@ class WebVideoBrowserModule : Module() {
         mapOf("size" to 0.0, "extension" to "", "error" to reason)
       }
     }
-    Function("downloadState") { id: String -> Downloads.state(id) }
+    Function("downloadState") { id: String, path: String -> Downloads.state(id, path) }
+    Function("pauseDownload") { id: String -> Downloads.pause(id) }
     // Differs between Android users, for example /storage/emulated/10 for a secondary user.
     Function("storageRoot") { Environment.getExternalStorageDirectory().absolutePath }
-    Function("cancelDownload") { id: String -> Downloads.cancel(id) }
+    Function("cancelDownload") { id: String, path: String -> Downloads.cancel(id, path) }
 
     View(WebVideoBrowserView::class) {
       Events("onVideoFound", "onPageState")
